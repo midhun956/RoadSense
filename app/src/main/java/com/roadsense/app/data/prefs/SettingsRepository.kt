@@ -1,0 +1,147 @@
+package com.roadsense.app.data.prefs
+
+import android.content.Context
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
+import com.roadsense.app.core.model.AppThemeMode
+import com.roadsense.app.core.model.CockpitMode
+import com.roadsense.app.core.model.MountingCalibration
+import com.roadsense.app.core.model.PowerProfile
+import com.roadsense.app.core.model.TelemetryCardType
+import com.roadsense.app.core.model.UnitSystem
+import com.roadsense.app.core.model.VehicleType
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+
+private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "roadsense_prefs")
+
+data class UserSettings(
+    val vehicleType: VehicleType = VehicleType.TWO_WHEELER,
+    val powerProfile: PowerProfile = PowerProfile.BALANCED,
+    val themeMode: AppThemeMode = AppThemeMode.DARK,
+    val unitSystem: UnitSystem = UnitSystem.METRIC,
+    val defaultCockpitMode: CockpitMode = CockpitMode.TELEMETRY,
+    val keepScreenOn: Boolean = true,
+    val immersiveMode: Boolean = false,
+    val prefer3dMap: Boolean = true,
+    val autoRideDetection: Boolean = false,
+    val enabledTelemetryCards: Set<TelemetryCardType> = setOf(
+        TelemetryCardType.LEAN_ANGLE,
+        TelemetryCardType.G_FORCE,
+        TelemetryCardType.ALTITUDE,
+        TelemetryCardType.ROAD_SURFACE,
+        TelemetryCardType.TRIP_DISTANCE,
+        TelemetryCardType.RIDE_DURATION,
+        TelemetryCardType.AVG_SPEED
+    ),
+    val calibration: MountingCalibration = MountingCalibration(),
+    val customTileKeyOrUrl: String = ""
+)
+
+class SettingsRepository(private val context: Context) {
+    private val json = Json { ignoreUnknownKeys = true }
+
+    private object Keys {
+        val VEHICLE_TYPE = stringPreferencesKey("vehicle_type")
+        val POWER_PROFILE = stringPreferencesKey("power_profile")
+        val THEME_MODE = stringPreferencesKey("theme_mode")
+        val UNIT_SYSTEM = stringPreferencesKey("unit_system")
+        val DEFAULT_COCKPIT_MODE = stringPreferencesKey("default_cockpit_mode")
+        val KEEP_SCREEN_ON = booleanPreferencesKey("keep_screen_on")
+        val IMMERSIVE_MODE = booleanPreferencesKey("immersive_mode")
+        val PREFER_3D_MAP = booleanPreferencesKey("prefer_3d_map")
+        val AUTO_RIDE_DETECTION = booleanPreferencesKey("auto_ride_detection")
+        val TELEMETRY_CARDS = stringSetPreferencesKey("telemetry_cards")
+        val CALIBRATION_JSON = stringPreferencesKey("calibration_json")
+        val CUSTOM_TILE_KEY_OR_URL = stringPreferencesKey("custom_tile_key_or_url")
+    }
+
+    val settings: Flow<UserSettings> = context.dataStore.data.map { prefs ->
+        val defaultSettings = UserSettings()
+        val cards = prefs[Keys.TELEMETRY_CARDS]?.mapNotNull { name ->
+            runCatching { TelemetryCardType.valueOf(name) }.getOrNull()
+        }?.toSet() ?: defaultSettings.enabledTelemetryCards
+
+        val calibration = prefs[Keys.CALIBRATION_JSON]?.let { raw ->
+            runCatching { json.decodeFromString<MountingCalibration>(raw) }.getOrNull()
+        } ?: defaultSettings.calibration
+
+        UserSettings(
+            vehicleType = enumOrDefault(prefs[Keys.VEHICLE_TYPE], defaultSettings.vehicleType),
+            powerProfile = enumOrDefault(prefs[Keys.POWER_PROFILE], defaultSettings.powerProfile),
+            themeMode = enumOrDefault(prefs[Keys.THEME_MODE], defaultSettings.themeMode),
+            unitSystem = enumOrDefault(prefs[Keys.UNIT_SYSTEM], defaultSettings.unitSystem),
+            defaultCockpitMode = enumOrDefault(prefs[Keys.DEFAULT_COCKPIT_MODE], defaultSettings.defaultCockpitMode),
+            keepScreenOn = prefs[Keys.KEEP_SCREEN_ON] ?: defaultSettings.keepScreenOn,
+            immersiveMode = prefs[Keys.IMMERSIVE_MODE] ?: defaultSettings.immersiveMode,
+            prefer3dMap = prefs[Keys.PREFER_3D_MAP] ?: defaultSettings.prefer3dMap,
+            autoRideDetection = prefs[Keys.AUTO_RIDE_DETECTION] ?: defaultSettings.autoRideDetection,
+            enabledTelemetryCards = cards,
+            calibration = calibration,
+            customTileKeyOrUrl = prefs[Keys.CUSTOM_TILE_KEY_OR_URL] ?: ""
+        )
+    }
+
+    suspend fun setVehicleType(type: VehicleType) {
+        context.dataStore.edit { it[Keys.VEHICLE_TYPE] = type.name }
+    }
+
+    suspend fun setPowerProfile(profile: PowerProfile) {
+        context.dataStore.edit { it[Keys.POWER_PROFILE] = profile.name }
+    }
+
+    suspend fun setThemeMode(mode: AppThemeMode) {
+        context.dataStore.edit { it[Keys.THEME_MODE] = mode.name }
+    }
+
+    suspend fun setUnitSystem(unit: UnitSystem) {
+        context.dataStore.edit { it[Keys.UNIT_SYSTEM] = unit.name }
+    }
+
+    suspend fun setDefaultCockpitMode(mode: CockpitMode) {
+        context.dataStore.edit { it[Keys.DEFAULT_COCKPIT_MODE] = mode.name }
+    }
+
+    suspend fun setKeepScreenOn(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.KEEP_SCREEN_ON] = enabled }
+    }
+
+    suspend fun setImmersiveMode(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.IMMERSIVE_MODE] = enabled }
+    }
+
+    suspend fun setPrefer3dMap(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.PREFER_3D_MAP] = enabled }
+    }
+
+    suspend fun setAutoRideDetection(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.AUTO_RIDE_DETECTION] = enabled }
+    }
+
+    suspend fun setEnabledTelemetryCards(cards: Set<TelemetryCardType>) {
+        context.dataStore.edit { it[Keys.TELEMETRY_CARDS] = cards.map { c -> c.name }.toSet() }
+    }
+
+    suspend fun saveCalibration(calibration: MountingCalibration) {
+        context.dataStore.edit {
+            it[Keys.CALIBRATION_JSON] = json.encodeToString(calibration)
+            it[Keys.VEHICLE_TYPE] = calibration.vehicleType.name
+        }
+    }
+
+    suspend fun setCustomTileKeyOrUrl(value: String) {
+        context.dataStore.edit { it[Keys.CUSTOM_TILE_KEY_OR_URL] = value.trim() }
+    }
+
+    private inline fun <reified T : Enum<T>> enumOrDefault(raw: String?, fallback: T): T {
+        if (raw == null) return fallback
+        return runCatching { enumValueOf<T>(raw) }.getOrDefault(fallback)
+    }
+}

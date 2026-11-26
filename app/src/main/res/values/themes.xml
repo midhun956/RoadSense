@@ -1,0 +1,7 @@
+<resources>
+    <style name="Theme.RoadSense" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#0C1016</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+    </style>
+</resources>
