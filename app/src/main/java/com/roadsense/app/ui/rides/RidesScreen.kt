@@ -238,6 +238,9 @@ private fun RideDetailView(
         }
     }
     val selectedPoint = points.getOrNull(timelineIndex.coerceIn(0, (points.size - 1).coerceAtLeast(0)))
+    val speedProfile = remember(points) { points.map { it.speedMs * 3.6f }.toFloatArray() }
+    val altProfile = remember(points) { points.map { it.altitudeM.toFloat() }.toFloatArray() }
+    val leanProfile = remember(points) { points.map { it.leanAngleDeg }.toFloatArray() }
 
     Column(
         modifier = Modifier
@@ -380,7 +383,7 @@ private fun RideDetailView(
                     Text("SPEED PROFILE (KM/H)", style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)
                     Spacer(modifier = Modifier.height(6.dp))
                     LiveLineChart(
-                        values = points.map { it.speedMs * 3.6f }.toFloatArray(),
+                        values = speedProfile,
                         minY = 0f,
                         maxY = (ride.maxSpeedKmh * 1.1f).coerceAtLeast(20f),
                         lineColor = palette.accent,
@@ -391,13 +394,12 @@ private fun RideDetailView(
             }
             RoadSenseCard(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(14.dp)) {
-                    val alts = points.map { it.altitudeM.toFloat() }.toFloatArray()
-                    val minAlt = alts.minOrNull() ?: 0f
-                    val maxAlt = (alts.maxOrNull() ?: 100f).coerceAtLeast(minAlt + 5f)
+                    val minAlt = remember(altProfile) { altProfile.minOrNull() ?: 0f }
+                    val maxAlt = remember(altProfile, minAlt) { (altProfile.maxOrNull() ?: 100f).coerceAtLeast(minAlt + 5f) }
                     Text("ELEVATION PROFILE (M)", style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)
                     Spacer(modifier = Modifier.height(6.dp))
                     LiveLineChart(
-                        values = alts,
+                        values = altProfile,
                         minY = minAlt,
                         maxY = maxAlt,
                         lineColor = palette.normal,
@@ -411,7 +413,7 @@ private fun RideDetailView(
                     Text("LEAN ANGLE HISTORY (°)", style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)
                     Spacer(modifier = Modifier.height(6.dp))
                     LiveLineChart(
-                        values = points.map { it.leanAngleDeg }.toFloatArray(),
+                        values = leanProfile,
                         minY = -55f,
                         maxY = 55f,
                         lineColor = palette.accent,

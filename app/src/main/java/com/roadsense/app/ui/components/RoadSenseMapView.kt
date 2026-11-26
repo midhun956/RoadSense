@@ -192,6 +192,12 @@ fun RoadSenseMapView(
         var renderLat = 0.0
         var renderLon = 0.0
         var renderBearing = latestBearing
+        var lastPuckLat = 0.0
+        var lastPuckLon = 0.0
+        var lastPuckAcc = -1f
+        var lastAppliedBearing = -999f
+        var lastAppliedLat = 0.0
+        var lastAppliedLon = 0.0
         var hasFix = false
         var hasCenteredOnce = false
         var lastFrameNs = 0L
@@ -236,40 +242,54 @@ fun RoadSenseMapView(
                     renderLat += (gatedLat - renderLat) * posAlpha
                     renderLon += (gatedLon - renderLon) * posAlpha
 
-                    updateVehiclePuckAndHalo(
-                        style = style,
-                        lat = renderLat,
-                        lon = renderLon,
-                        accuracyM = latestAccuracyM,
-                        zoom = map.cameraPosition.zoom
-                    )
+                    // Skip GeoJSON/JNI updates when puck hasn't moved
+                    if (abs(renderLat - lastPuckLat) > 1e-7 || abs(renderLon - lastPuckLon) > 1e-7 || abs(latestAccuracyM - lastPuckAcc) > 0.5f) {
+                        lastPuckLat = renderLat
+                        lastPuckLon = renderLon
+                        lastPuckAcc = latestAccuracyM
+                        updateVehiclePuckAndHalo(
+                            style = style,
+                            lat = renderLat,
+                            lon = renderLon,
+                            accuracyM = latestAccuracyM,
+                            zoom = map.cameraPosition.zoom
+                        )
+                    }
                 }
 
                 if (latestFollow) {
-                    val tilt = if (latest3d) 55.0 else 0.0
-                    val paddingTopPx = if (mapView.height > 0) mapView.height * 0.25 else 200.0
+                    val bearingChanged = abs(((renderBearing - lastAppliedBearing + 540f) % 360f) - 180f) > 0.15f
+                    val posChanged = abs(renderLat - lastAppliedLat) > 1e-7 || abs(renderLon - lastAppliedLon) > 1e-7
+                    if (!hasCenteredOnce || bearingChanged || posChanged) {
+                        lastAppliedBearing = renderBearing
+                        lastAppliedLat = renderLat
+                        lastAppliedLon = renderLon
 
-                    if (!hasFix) {
-                        val pos = CameraPosition.Builder(map.cameraPosition)
-                            .tilt(tilt)
-                            .bearing(renderBearing.toDouble())
-                            .build()
-                        map.moveCamera(CameraUpdateFactory.newCameraPosition(pos))
-                    } else {
-                        val targetZoom = if (!hasCenteredOnce) {
-                            hasCenteredOnce = true
-                            16.4
+                        val tilt = if (latest3d) 55.0 else 0.0
+                        val paddingTopPx = if (mapView.height > 0) mapView.height * 0.25 else 200.0
+
+                        if (!hasFix) {
+                            val pos = CameraPosition.Builder(map.cameraPosition)
+                                .tilt(tilt)
+                                .bearing(renderBearing.toDouble())
+                                .build()
+                            map.moveCamera(CameraUpdateFactory.newCameraPosition(pos))
                         } else {
-                            map.cameraPosition.zoom
+                            val targetZoom = if (!hasCenteredOnce) {
+                                hasCenteredOnce = true
+                                16.4
+                            } else {
+                                map.cameraPosition.zoom
+                            }
+                            val pos = CameraPosition.Builder()
+                                .target(LatLng(renderLat, renderLon))
+                                .zoom(targetZoom)
+                                .tilt(tilt)
+                                .bearing(renderBearing.toDouble())
+                                .padding(0.0, paddingTopPx, 0.0, 0.0)
+                                .build()
+                            map.moveCamera(CameraUpdateFactory.newCameraPosition(pos))
                         }
-                        val pos = CameraPosition.Builder()
-                            .target(LatLng(renderLat, renderLon))
-                            .zoom(targetZoom)
-                            .tilt(tilt)
-                            .bearing(renderBearing.toDouble())
-                            .padding(0.0, paddingTopPx, 0.0, 0.0)
-                            .build()
-                        map.moveCamera(CameraUpdateFactory.newCameraPosition(pos))
                     }
                 }
             }

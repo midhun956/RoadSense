@@ -27,14 +27,12 @@ import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.CompassCalibration
 import androidx.compose.material.icons.outlined.Explore
 import androidx.compose.material.icons.outlined.Memory
-import androidx.compose.material.icons.outlined.Save
 import androidx.compose.material.icons.outlined.Speed
 import androidx.compose.material.icons.outlined.Terrain
 import androidx.compose.material.icons.outlined.Timeline
 import androidx.compose.material.icons.outlined.Vibration
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -43,8 +41,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -83,8 +79,7 @@ enum class LabModule(val title: String, val desc: String, val icon: ImageVector)
     PERFORMANCE("Performance Lab", "0–40/60/100, 1/4 mi & braking", Icons.Outlined.Speed),
     ALTIMETER("Gradient & Altimeter", "Elevation, gradient & vertical speed", Icons.Outlined.Terrain),
     ORIENTATION("Orientation", "Compass, pitch/roll/yaw & gyro", Icons.Outlined.CompassCalibration),
-    HARDWARE("Hardware Inspector", "Sensors, FIFO, power & live rates", Icons.Outlined.Memory),
-    RECORDER("Data Recorder", "Selective raw sensor CSV/JSON", Icons.Outlined.Save)
+    HARDWARE("Hardware Inspector", "Sensors, FIFO, power & live rates", Icons.Outlined.Memory)
 }
 
 @Composable
@@ -177,7 +172,6 @@ fun LabScreen(
                     LabModule.ALTIMETER -> AltimeterLabView(gnss, dynamics)
                     LabModule.ORIENTATION -> OrientationLabView(container, gnss, dynamics)
                     LabModule.HARDWARE -> HardwareInspectorView(container, activeSensors)
-                    LabModule.RECORDER -> DataRecorderView(container)
                 }
             }
         }
@@ -575,69 +569,6 @@ private fun HardwareInspectorView(
                     )
                 }
             }
-        }
-    }
-}
-
-@Composable
-private fun DataRecorderView(container: RoadSenseContainer) {
-    val palette = LocalRoadSensePalette.current
-    var recAccel by remember { mutableStateOf(true) }
-    var recGyro by remember { mutableStateOf(true) }
-    var isRecording by remember { mutableStateOf(false) }
-    var sampleCount by remember { mutableIntStateOf(0) }
-
-    DisposableEffect(isRecording, recAccel, recGyro) {
-        val id = "RawDataRecorder"
-        if (isRecording) {
-            if (recAccel) {
-                container.sensorManager.subscribe(
-                    SensorSubscriptionRequest(id, "Raw data recording", Sensor.TYPE_ACCELEROMETER, 50, isLabSession = true)
-                )
-            }
-            if (recGyro && container.sensorManager.isSensorAvailable(Sensor.TYPE_GYROSCOPE)) {
-                container.sensorManager.subscribe(
-                    SensorSubscriptionRequest(id, "Raw data recording", Sensor.TYPE_GYROSCOPE, 50, isLabSession = true)
-                )
-            }
-        }
-        onDispose { container.sensorManager.unsubscribeAllForConsumer(id) }
-    }
-
-    LaunchedEffect(isRecording) {
-        if (isRecording) {
-            container.sensorManager.samples.collect { sampleCount++ }
-        }
-    }
-
-    Column(
-        modifier = Modifier.fillMaxSize().padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
-    ) {
-        RoadSenseCard(modifier = Modifier.fillMaxWidth()) {
-            Column(modifier = Modifier.padding(14.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(checked = recAccel, onCheckedChange = { recAccel = it })
-                    Text("Accelerometer (50 Hz)", color = palette.textPrimary)
-                }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(checked = recGyro, onCheckedChange = { recGyro = it })
-                    Text("Gyroscope (50 Hz)", color = palette.textPrimary)
-                }
-            }
-        }
-        TelemetryCard(
-            label = "Samples Captured",
-            value = sampleCount.toString(),
-            subtitle = "Estimated size: ${(sampleCount * 48) / 1024} KB"
-        )
-        Button(
-            onClick = { isRecording = !isRecording },
-            colors = ButtonDefaults.buttonColors(containerColor = palette.accent, contentColor = Color.Black),
-            shape = RoundedCornerShape(12.dp),
-            modifier = Modifier.fillMaxWidth().height(50.dp)
-        ) {
-            Text(if (isRecording) "Stop Recording" else "Start Selective Recording", fontWeight = FontWeight.Bold)
         }
     }
 }

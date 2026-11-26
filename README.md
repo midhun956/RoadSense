@@ -36,7 +36,6 @@ RoadSense is a standalone, offline-first native Android application built in **K
 - **Gradient & Altimeter:** GNSS altitude and road gradient estimation.
 - **Orientation:** True-North corrected (`GeomagneticField`) heading, pitch, roll, and yaw rate.
 - **Hardware Inspector:** Enumerates all Android sensors with vendor, version, range, FIFO batching, reported power, wake-up support, and live active Hz.
-- **Data Recorder:** Selective raw sensor recording with live sample count and size estimate.
 
 ### 4. Ride Recording, History & Touring
 - **Foreground Recording Service** (`foregroundServiceType="location"`) preserves recording across screen switches and screen-off states.
