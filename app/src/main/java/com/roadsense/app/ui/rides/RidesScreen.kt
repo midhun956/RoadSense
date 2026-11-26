@@ -286,6 +286,14 @@ private fun RideDetailView(
             TelemetryCard("Potholes / Bumps", "${ride.potholeCount} / ${ride.bumpCount}", modifier = Modifier.weight(1f))
             TelemetryCard("Ascent", String.format(Locale.US, "%.0f m", ride.elevationGainM), modifier = Modifier.weight(1f))
         }
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            TelemetryCard("Max Left Lean", String.format(Locale.US, "%.1f°", ride.maxLeftLeanDeg), modifier = Modifier.weight(1f))
+            TelemetryCard("Max Right Lean", String.format(Locale.US, "%.1f°", ride.maxRightLeanDeg), modifier = Modifier.weight(1f))
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            TelemetryCard("Peak Braking", String.format(Locale.US, "%.2f G", ride.peakBrakingG), modifier = Modifier.weight(1f))
+            TelemetryCard("Peak Accel", String.format(Locale.US, "%.2f G", ride.peakAccelG), modifier = Modifier.weight(1f))
+        }
 
         if (points.isNotEmpty() && selectedPoint != null) {
             // Interactive Route Map History
@@ -394,6 +402,19 @@ private fun RideDetailView(
                         maxY = maxAlt,
                         lineColor = palette.normal,
                         showZeroLine = false,
+                        modifier = Modifier.fillMaxWidth().height(85.dp)
+                    )
+                }
+            }
+            RoadSenseCard(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(14.dp)) {
+                    Text("LEAN ANGLE HISTORY (°)", style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)
+                    Spacer(modifier = Modifier.height(6.dp))
+                    LiveLineChart(
+                        values = points.map { it.leanAngleDeg }.toFloatArray(),
+                        minY = -55f,
+                        maxY = 55f,
+                        lineColor = palette.accent,
                         modifier = Modifier.fillMaxWidth().height(85.dp)
                     )
                 }
