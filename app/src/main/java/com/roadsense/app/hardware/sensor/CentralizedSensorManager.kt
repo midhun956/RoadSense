@@ -5,6 +5,8 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.os.Handler
+import android.os.HandlerThread
 import com.roadsense.app.hardware.power.PowerProfileManager
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -52,6 +54,8 @@ class CentralizedSensorManager(
     private val powerProfileManager: PowerProfileManager
 ) {
     private val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
+    private val sensorThread = HandlerThread("RoadSenseSensors").apply { start() }
+    private val sensorHandler = Handler(sensorThread.looper)
     private val lock = Any()
 
     // consumerKey ("$consumerId:$sensorType") -> request
@@ -147,8 +151,10 @@ class CentralizedSensorManager(
             batchUs = minBatchUs,
             reasons = matching.map { "${it.consumerId} (${it.reason})" }
         )
-        sensorManager.registerListener(listener, sensor, periodUs, minBatchUs)
-        activeListeners[sensorType] = listener
+        val registered = sensorManager.registerListener(listener, sensor, periodUs, minBatchUs, sensorHandler)
+        if (registered) {
+            activeListeners[sensorType] = listener
+        }
         publishStatusesLocked()
     }
 

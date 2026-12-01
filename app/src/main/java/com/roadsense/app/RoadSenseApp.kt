@@ -2,6 +2,8 @@ package com.roadsense.app
 
 import android.app.Application
 import androidx.room.Room
+import com.roadsense.app.core.altitude.AltitudeEstimator
+import com.roadsense.app.core.diagnostics.DiagnosticRecorder
 import com.roadsense.app.core.fusion.SensorFusionEngine
 import com.roadsense.app.core.perf.PerformanceLabEngine
 import com.roadsense.app.core.road.RoadIntelligenceEngine
@@ -29,18 +31,22 @@ class RoadSenseContainer(application: Application) {
     val settingsRepository = SettingsRepository(application)
     val powerProfileManager = PowerProfileManager(application).apply { startMonitoring() }
     val sensorManager = CentralizedSensorManager(application, powerProfileManager)
-    val gnssEngine = GnssLocationEngine(application, powerProfileManager)
+    val altitudeEstimator = AltitudeEstimator(application)
+    val diagnosticRecorder = DiagnosticRecorder()
+    val gnssEngine = GnssLocationEngine(application, powerProfileManager, appScope, altitudeEstimator)
     val hardwareInspector = HardwareInspector(sensorManager)
 
     val database: RoadSenseDatabase = Room.databaseBuilder(
         application,
         RoadSenseDatabase::class.java,
         "roadsense.db"
-    ).build()
+    )
+        .addMigrations(RoadSenseDatabase.MIGRATION_1_2, RoadSenseDatabase.MIGRATION_2_3)
+        .build()
 
-    val sensorFusionEngine = SensorFusionEngine(sensorManager, gnssEngine, appScope)
+    val sensorFusionEngine = SensorFusionEngine(sensorManager, gnssEngine, appScope, diagnosticRecorder)
     val roadIntelligenceEngine = RoadIntelligenceEngine(sensorManager, gnssEngine, appScope)
-    val performanceLabEngine = PerformanceLabEngine()
+    val performanceLabEngine = PerformanceLabEngine(gnssEngine, appScope)
     val offlineRegionManager by lazy { OfflineRegionManager(application) }
 
     init {
@@ -50,6 +56,14 @@ class RoadSenseContainer(application: Application) {
                 .distinctUntilChanged()
                 .collect { profile ->
                     powerProfileManager.setPowerProfile(profile)
+                }
+        }
+        // Reconcile active hardware subscriptions immediately whenever profile, thermal status, or system saver changes
+        appScope.launch {
+            powerProfileManager.state
+                .map { Triple(it.powerProfile, it.thermalLevel, it.systemBatterySaver) }
+                .distinctUntilChanged()
+                .collect {
                     sensorManager.refreshPowerCaps()
                     gnssEngine.refreshProfile()
                 }

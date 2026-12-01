@@ -8,10 +8,13 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.roadsense.app.core.model.AltitudeReferenceSystem
 import com.roadsense.app.core.model.AppThemeMode
 import com.roadsense.app.core.model.CockpitMode
+import com.roadsense.app.core.model.MountType
 import com.roadsense.app.core.model.MountingCalibration
 import com.roadsense.app.core.model.PowerProfile
+import com.roadsense.app.core.model.RecordingConfig
 import com.roadsense.app.core.model.TelemetryCardType
 import com.roadsense.app.core.model.UnitSystem
 import com.roadsense.app.core.model.VehicleType
@@ -24,6 +27,7 @@ private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(na
 
 data class UserSettings(
     val vehicleType: VehicleType = VehicleType.TWO_WHEELER,
+    val recordingConfig: RecordingConfig = RecordingConfig.FIXED_MOUNT,
     val powerProfile: PowerProfile = PowerProfile.BALANCED,
     val themeMode: AppThemeMode = AppThemeMode.DARK,
     val unitSystem: UnitSystem = UnitSystem.METRIC,
@@ -42,6 +46,7 @@ data class UserSettings(
         TelemetryCardType.AVG_SPEED
     ),
     val calibration: MountingCalibration = MountingCalibration(),
+    val preferredAltitudeReference: AltitudeReferenceSystem = AltitudeReferenceSystem.MSL_ORTHOMETRIC,
     val customTileKeyOrUrl: String = ""
 )
 
@@ -50,6 +55,7 @@ class SettingsRepository(private val context: Context) {
 
     private object Keys {
         val VEHICLE_TYPE = stringPreferencesKey("vehicle_type")
+        val RECORDING_CONFIG = stringPreferencesKey("recording_config")
         val POWER_PROFILE = stringPreferencesKey("power_profile")
         val THEME_MODE = stringPreferencesKey("theme_mode")
         val UNIT_SYSTEM = stringPreferencesKey("unit_system")
@@ -60,6 +66,7 @@ class SettingsRepository(private val context: Context) {
         val AUTO_RIDE_DETECTION = booleanPreferencesKey("auto_ride_detection")
         val TELEMETRY_CARDS = stringSetPreferencesKey("telemetry_cards")
         val CALIBRATION_JSON = stringPreferencesKey("calibration_json")
+        val ALTITUDE_REF_PREF = stringPreferencesKey("altitude_ref_pref")
         val CUSTOM_TILE_KEY_OR_URL = stringPreferencesKey("custom_tile_key_or_url")
     }
 
@@ -73,8 +80,16 @@ class SettingsRepository(private val context: Context) {
             runCatching { json.decodeFromString<MountingCalibration>(raw) }.getOrNull()
         } ?: defaultSettings.calibration
 
+        val rawConfig = enumOrDefault(prefs[Keys.RECORDING_CONFIG], defaultSettings.recordingConfig)
+        val effectiveConfig = if (calibration.mountType == MountType.POCKET && rawConfig == RecordingConfig.FIXED_MOUNT) {
+            RecordingConfig.POCKET_BASIC
+        } else {
+            rawConfig
+        }
+
         UserSettings(
             vehicleType = enumOrDefault(prefs[Keys.VEHICLE_TYPE], defaultSettings.vehicleType),
+            recordingConfig = effectiveConfig,
             powerProfile = enumOrDefault(prefs[Keys.POWER_PROFILE], defaultSettings.powerProfile),
             themeMode = enumOrDefault(prefs[Keys.THEME_MODE], defaultSettings.themeMode),
             unitSystem = enumOrDefault(prefs[Keys.UNIT_SYSTEM], defaultSettings.unitSystem),
@@ -85,12 +100,17 @@ class SettingsRepository(private val context: Context) {
             autoRideDetection = prefs[Keys.AUTO_RIDE_DETECTION] ?: defaultSettings.autoRideDetection,
             enabledTelemetryCards = cards,
             calibration = calibration,
+            preferredAltitudeReference = enumOrDefault(prefs[Keys.ALTITUDE_REF_PREF], defaultSettings.preferredAltitudeReference),
             customTileKeyOrUrl = prefs[Keys.CUSTOM_TILE_KEY_OR_URL] ?: ""
         )
     }
 
     suspend fun setVehicleType(type: VehicleType) {
         context.dataStore.edit { it[Keys.VEHICLE_TYPE] = type.name }
+    }
+
+    suspend fun setRecordingConfig(config: RecordingConfig) {
+        context.dataStore.edit { it[Keys.RECORDING_CONFIG] = config.name }
     }
 
     suspend fun setPowerProfile(profile: PowerProfile) {
@@ -133,7 +153,18 @@ class SettingsRepository(private val context: Context) {
         context.dataStore.edit {
             it[Keys.CALIBRATION_JSON] = json.encodeToString(calibration)
             it[Keys.VEHICLE_TYPE] = calibration.vehicleType.name
+            if (calibration.mountType == MountType.POCKET) {
+                if (it[Keys.RECORDING_CONFIG] == null || it[Keys.RECORDING_CONFIG] == RecordingConfig.FIXED_MOUNT.name) {
+                    it[Keys.RECORDING_CONFIG] = RecordingConfig.POCKET_BASIC.name
+                }
+            } else {
+                it[Keys.RECORDING_CONFIG] = RecordingConfig.FIXED_MOUNT.name
+            }
         }
+    }
+
+    suspend fun setPreferredAltitudeReference(ref: AltitudeReferenceSystem) {
+        context.dataStore.edit { it[Keys.ALTITUDE_REF_PREF] = ref.name }
     }
 
     suspend fun setCustomTileKeyOrUrl(value: String) {

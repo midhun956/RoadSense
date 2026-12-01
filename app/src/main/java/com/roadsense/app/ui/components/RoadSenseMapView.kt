@@ -74,6 +74,8 @@ fun RoadSenseMapView(
     val lifecycleOwner = LocalLifecycleOwner.current
     var mapLibreMap by remember { mutableStateOf<MapLibreMap?>(null) }
     var mapStyle by remember { mutableStateOf<Style?>(null) }
+    var isLifecycleActive by remember { mutableStateOf(true) }
+    var userOverrodeZoom by remember { mutableStateOf(false) }
 
     // Latest values read directly inside the render loop without restarting LaunchedEffect
     val latestLat by rememberUpdatedState(latitude)
@@ -95,11 +97,11 @@ fun RoadSenseMapView(
     DisposableEffect(lifecycleOwner, mapView) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_START -> mapView.onStart()
-                Lifecycle.Event.ON_RESUME -> mapView.onResume()
-                Lifecycle.Event.ON_PAUSE -> mapView.onPause()
-                Lifecycle.Event.ON_STOP -> mapView.onStop()
-                Lifecycle.Event.ON_DESTROY -> mapView.onDestroy()
+                Lifecycle.Event.ON_START -> { isLifecycleActive = true; mapView.onStart() }
+                Lifecycle.Event.ON_RESUME -> { isLifecycleActive = true; mapView.onResume() }
+                Lifecycle.Event.ON_PAUSE -> { isLifecycleActive = false; mapView.onPause() }
+                Lifecycle.Event.ON_STOP -> { isLifecycleActive = false; mapView.onStop() }
+                Lifecycle.Event.ON_DESTROY -> { isLifecycleActive = false; mapView.onDestroy() }
                 else -> Unit
             }
         }
@@ -131,6 +133,7 @@ fun RoadSenseMapView(
             })
             map.addOnScaleListener(object : MapLibreMap.OnScaleListener {
                 override fun onScaleBegin(detector: org.maplibre.android.gestures.StandardScaleGestureDetector) {
+                    userOverrodeZoom = true
                     onUserMapInteraction()
                 }
                 override fun onScale(detector: org.maplibre.android.gestures.StandardScaleGestureDetector) {}
@@ -182,8 +185,9 @@ fun RoadSenseMapView(
         map.easeCamera(CameraUpdateFactory.newCameraPosition(pos), 350)
     }
 
-    // Single frame-synchronized 30-60 FPS interpolation loop (Google Maps style)
-    LaunchedEffect(mapLibreMap, mapStyle) {
+    // Single frame-synchronized interpolation loop (paused when lifecycle inactive)
+    LaunchedEffect(mapLibreMap, mapStyle, isLifecycleActive) {
+        if (!isLifecycleActive) return@LaunchedEffect
         val map = mapLibreMap ?: return@LaunchedEffect
         val style = mapStyle ?: return@LaunchedEffect
 
@@ -278,8 +282,17 @@ fun RoadSenseMapView(
                             val targetZoom = if (!hasCenteredOnce) {
                                 hasCenteredOnce = true
                                 16.4
-                            } else {
+                            } else if (userOverrodeZoom) {
                                 map.cameraPosition.zoom
+                            } else {
+                                // Speed-dependent zoom with gentle damping
+                                val desiredZoom = when {
+                                    latestSpeedKmh > 85f -> 14.8
+                                    latestSpeedKmh > 45f -> 15.8
+                                    else -> 16.6
+                                }
+                                val curZ = map.cameraPosition.zoom
+                                curZ + (desiredZoom - curZ) * 0.04
                             }
                             val pos = CameraPosition.Builder()
                                 .target(LatLng(renderLat, renderLon))

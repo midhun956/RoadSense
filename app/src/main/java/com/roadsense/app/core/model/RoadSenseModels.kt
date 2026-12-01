@@ -16,6 +16,12 @@ enum class MountType {
     POCKET
 }
 
+enum class RecordingConfig {
+    POCKET_BASIC,
+    POCKET_ENHANCED,
+    FIXED_MOUNT
+}
+
 enum class PowerProfile {
     BATTERY_SAVER,
     BALANCED,
@@ -41,11 +47,38 @@ enum class CockpitMode {
     MINIMAL
 }
 
-enum class MeasurementIntegrity {
+enum class AvailabilityState {
+    AVAILABLE,
+    ESTIMATED,
+    LOW_CONFIDENCE,
+    UNAVAILABLE,
+    UNSUPPORTED_HARDWARE,
+    UNCALIBRATED,
+    STALE,
+    DISABLED_BY_USER,
+    DISABLED_BY_POWER_POLICY,
+    REQUIRES_FIXED_MOUNT,
+    INSUFFICIENT_DATA,
+    LEGACY_UNKNOWN;
+
+    val isUsable: Boolean
+        get() = this == AVAILABLE || this == ESTIMATED || this == LOW_CONFIDENCE
+}
+
+enum class MeasurementSource {
     DIRECT_HARDWARE,
     DERIVED_CALCULATION,
+    GNSS_ESTIMATE,
+    EXPERIMENTAL_ESTIMATE,
     EXTERNAL_GEOGRAPHIC,
-    EXPERIMENTAL_ESTIMATE
+    UNAVAILABLE
+}
+
+enum class HeadingSource {
+    GNSS_COURSE,
+    MAGNETIC_NORTH,
+    RELATIVE_GYRO,
+    UNAVAILABLE
 }
 
 enum class MeasurementConfidence {
@@ -66,7 +99,8 @@ enum class RoadEventType {
     POTHOLE,
     SPEED_BREAKER,
     BUMP,
-    ROUGH_PATCH
+    ROUGH_PATCH,
+    UNKNOWN_IMPACT
 }
 
 enum class ThermalLevel {
@@ -83,13 +117,66 @@ enum class GnssFixStatus {
     SEARCHING,
     FIX_2D,
     FIX_3D,
-    DEAD_RECKONING
+    STALE,
+    LOST,
+    INERTIAL_SPEED_ESTIMATE
+}
+
+enum class GnssFreshness {
+    ACQUIRING,
+    FRESH,
+    STALE,
+    LOST,
+    UNAVAILABLE
+}
+
+enum class AltitudeReferenceSystem {
+    MSL_ORTHOMETRIC,
+    WGS84_ELLIPSOID,
+    RELATIVE,
+    LEGACY_UNKNOWN
+}
+
+enum class AltitudeConversionStatus {
+    NATIVE_MSL,
+    CONVERTED_OFFLINE_GEOID,
+    ELLIPSOID_FALLBACK,
+    FAILED_CONVERSION,
+    UNAVAILABLE
+}
+
+data class AltitudeMeasurement(
+    val latitude: Double = 0.0,
+    val longitude: Double = 0.0,
+    val ellipsoidalAltitudeM: Double? = null,
+    val mslAltitudeM: Double? = null,
+    val geoidSeparationM: Double? = null,
+    val appliedGeoidCorrectionM: Double? = null,
+    val ellipsoidalVerticalAccuracyM: Float? = null,
+    val mslVerticalAccuracyM: Float? = null,
+    val altitudeSource: MeasurementSource = MeasurementSource.UNAVAILABLE,
+    val referenceSystem: AltitudeReferenceSystem = AltitudeReferenceSystem.WGS84_ELLIPSOID,
+    val conversionStatus: AltitudeConversionStatus = AltitudeConversionStatus.UNAVAILABLE,
+    val geoidModelName: String? = null,
+    val timestampMs: Long = 0L,
+    val availability: AvailabilityState = AvailabilityState.UNAVAILABLE,
+    val confidence: MeasurementConfidence = MeasurementConfidence.UNAVAILABLE
+) {
+    val primaryAltitudeM: Double?
+        get() = mslAltitudeM ?: ellipsoidalAltitudeM
+
+    val primaryVerticalAccuracyM: Float?
+        get() = mslVerticalAccuracyM ?: ellipsoidalVerticalAccuracyM
 }
 
 enum class RecordingState {
     IDLE,
+    STARTING,
     RECORDING,
-    PAUSED
+    PAUSED,
+    STOPPING,
+    INTERRUPTED,
+    RECOVERING
 }
 
 @Serializable
@@ -116,43 +203,92 @@ data class MountingCalibration(
 
 data class GnssState(
     val fixStatus: GnssFixStatus = GnssFixStatus.SEARCHING,
+    val freshness: GnssFreshness = GnssFreshness.ACQUIRING,
     val latitude: Double = 0.0,
     val longitude: Double = 0.0,
-    val altitudeM: Double = 0.0,
-    val hasAltitude: Boolean = false,
+    val hasPosition: Boolean = false,
+    val altitudeM: Double? = null,
+    val ellipsoidalAltitudeM: Double? = null,
+    val mslAltitudeM: Double? = null,
+    val geoidSeparationM: Double? = null,
+    val appliedGeoidCorrectionM: Double? = null,
+    val verticalAccuracyM: Float? = null,
+    val mslVerticalAccuracyM: Float? = null,
+    val altitudeSource: MeasurementSource = MeasurementSource.UNAVAILABLE,
+    val altitudeReferenceSystem: AltitudeReferenceSystem = AltitudeReferenceSystem.WGS84_ELLIPSOID,
+    val altitudeConversionStatus: AltitudeConversionStatus = AltitudeConversionStatus.UNAVAILABLE,
+    val geoidModelName: String? = null,
     val speedMs: Float = 0f,
+    val hasSpeed: Boolean = false,
+    val speedAccuracyMps: Float? = null,
     val bearingDeg: Float = 0f,
     val hasBearing: Boolean = false,
+    val bearingAccuracyDeg: Float? = null,
     val accuracyM: Float = 0f,
     val satellitesUsed: Int = 0,
     val satellitesInView: Int = 0,
     val timestampMs: Long = 0L,
-    val elapsedRealtimeNanos: Long = 0L
+    val elapsedRealtimeNanos: Long = 0L,
+    val sampleAgeMs: Long = 0L
+)
+
+/**
+ * Independent basic GNSS telemetry pipeline usable without SensorFusionEngine (e.g. Minimal mode & Pocket Basic).
+ */
+data class BasicGnssTelemetry(
+    val speedKmh: Float? = null,
+    val speedAvailability: AvailabilityState = AvailabilityState.UNAVAILABLE,
+    val courseDeg: Float? = null,
+    val altitudeM: Double? = null,
+    val altitudeReferenceSystem: AltitudeReferenceSystem = AltitudeReferenceSystem.WGS84_ELLIPSOID,
+    val accuracyM: Float? = null,
+    val speedAccuracyKmh: Float? = null,
+    val freshness: GnssFreshness = GnssFreshness.ACQUIRING,
+    val sampleAgeMs: Long = 0L
 )
 
 data class VehicleDynamicsState(
-    val speedKmh: Float = 0f,
-    val headingDeg: Float = 0f,
-    val leanAngleDeg: Float = 0f,
-    val maxLeftLeanDeg: Float = 0f,
-    val maxRightLeanDeg: Float = 0f,
+    val speedKmh: Float? = null,
+    val speedSource: MeasurementSource = MeasurementSource.UNAVAILABLE,
+    val headingDeg: Float? = null,
+    val headingSource: HeadingSource = HeadingSource.UNAVAILABLE,
+    val leanAngleDeg: Float? = null,
+    val maxLeftLeanDeg: Float? = null,
+    val maxRightLeanDeg: Float? = null,
     val leanConfidence: MeasurementConfidence = MeasurementConfidence.UNAVAILABLE,
-    val rollDeg: Float = 0f,
-    val pitchDeg: Float = 0f,
-    val yawRateDegPerSec: Float = 0f,
-    val longitudinalG: Float = 0f,
-    val lateralG: Float = 0f,
-    val verticalG: Float = 0f,
-    val combinedG: Float = 0f,
-    val peakAccelG: Float = 0f,
-    val peakBrakingG: Float = 0f,
-    val peakLateralG: Float = 0f,
-    val roadGradientPct: Float = 0f,
+    val leanAvailability: AvailabilityState = AvailabilityState.UNAVAILABLE,
+    val leanSource: MeasurementSource = MeasurementSource.UNAVAILABLE,
+    val rollDeg: Float? = null,
+    val pitchDeg: Float? = null,
+    val horizonAvailability: AvailabilityState = AvailabilityState.UNAVAILABLE,
+    val yawRateDegPerSec: Float? = null,
+    val longitudinalG: Float? = null,
+    val lateralG: Float? = null,
+    val verticalG: Float? = null,
+    val combinedG: Float? = null,
+    val gForceAvailability: AvailabilityState = AvailabilityState.UNAVAILABLE,
+    val gForceSource: MeasurementSource = MeasurementSource.UNAVAILABLE,
+    val peakAccelG: Float? = null,
+    val peakBrakingG: Float? = null,
+    val peakLateralG: Float? = null,
+    val instantaneousPeakAccelG: Float? = null,
+    val instantaneousPeakBrakingG: Float? = null,
+    val sustainedLongG: Float? = null,
+    val impactActive: Boolean = false,
+    val estimatedInertialBiasMps2: Float? = null,
+    val gnssAccelEstG: Float? = null,
+    val dynamicsConfidence: MeasurementConfidence = MeasurementConfidence.UNAVAILABLE,
+    val turnRadiusM: Float? = null,
+    val filteredElevationM: Double? = null,
+    val verticalSpeedMs: Float? = null,
+    val roadGradientPct: Float? = null,
     val gradientConfidence: MeasurementConfidence = MeasurementConfidence.UNAVAILABLE,
+    val gradientAvailability: AvailabilityState = AvailabilityState.INSUFFICIENT_DATA,
     val roadSurface: RoadSurfaceQuality = RoadSurfaceQuality.UNKNOWN,
+    val roadSurfaceAvailability: AvailabilityState = AvailabilityState.UNAVAILABLE,
     val mountShiftedWarning: Boolean = false,
-    val isDeadReckoned: Boolean = false,
-    val deadReckoningDriftM: Float = 0f
+    val isInertialSpeedEstimate: Boolean = false,
+    val inertialUncertaintyKmh: Float = 0f
 )
 
 data class PowerHealthState(
@@ -167,17 +303,21 @@ data class PowerHealthState(
 data class ActiveRideStats(
     val rideId: Long = 0L,
     val state: RecordingState = RecordingState.IDLE,
+    val recordingConfig: RecordingConfig = RecordingConfig.FIXED_MOUNT,
     val distanceMeters: Double = 0.0,
     val totalDurationMs: Long = 0L,
     val movingDurationMs: Long = 0L,
+    val pausedDurationMs: Long = 0L,
     val stoppedDurationMs: Long = 0L,
     val avgSpeedKmh: Float = 0f,
     val maxSpeedKmh: Float = 0f,
-    val elevationGainM: Float = 0f,
-    val elevationLossM: Float = 0f,
-    val potholeCount: Int = 0,
-    val bumpCount: Int = 0,
-    val comfortScore: Int = 100
+    val elevationGainM: Float? = null,
+    val elevationLossM: Float? = null,
+    val potholeCount: Int? = null,
+    val bumpCount: Int? = null,
+    val comfortScore: Int? = null,
+    val roadIntelAvailability: AvailabilityState = AvailabilityState.UNAVAILABLE,
+    val dynamicsAvailability: AvailabilityState = AvailabilityState.UNAVAILABLE
 )
 
 enum class TelemetryCardType(val label: String, val twoWheelerOnly: Boolean = false) {

@@ -4,6 +4,8 @@ import android.content.res.Configuration
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -55,7 +57,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.roadsense.app.core.model.ActiveRideStats
+import com.roadsense.app.core.model.AvailabilityState
+import com.roadsense.app.core.model.BasicGnssTelemetry
 import com.roadsense.app.core.model.CockpitMode
+import com.roadsense.app.core.model.GnssFixStatus
 import com.roadsense.app.core.model.GnssState
 import com.roadsense.app.core.model.PowerHealthState
 import com.roadsense.app.core.model.RecordingState
@@ -83,6 +88,7 @@ fun CockpitScreen(
     onModeChange: (CockpitMode) -> Unit,
     settings: UserSettings,
     gnss: GnssState,
+    basicGnss: BasicGnssTelemetry = BasicGnssTelemetry(),
     dynamics: VehicleDynamicsState,
     powerHealth: PowerHealthState,
     rideStats: ActiveRideStats,
@@ -138,6 +144,7 @@ fun CockpitScreen(
                 CockpitMode.TELEMETRY -> TelemetryDashboard(
                     settings = settings,
                     gnss = gnss,
+                    basicGnss = basicGnss,
                     dynamics = dynamics,
                     rideStats = rideStats,
                     isLandscape = isLandscape
@@ -145,6 +152,7 @@ fun CockpitScreen(
                 CockpitMode.ROAD -> RoadViewDashboard(
                     settings = settings,
                     gnss = gnss,
+                    basicGnss = basicGnss,
                     dynamics = dynamics,
                     routePoints = routePoints,
                     allow3dMap = allow3dMap,
@@ -153,6 +161,7 @@ fun CockpitScreen(
                 CockpitMode.HYBRID -> HybridDashboard(
                     settings = settings,
                     gnss = gnss,
+                    basicGnss = basicGnss,
                     dynamics = dynamics,
                     rideStats = rideStats,
                     routePoints = routePoints,
@@ -163,8 +172,10 @@ fun CockpitScreen(
                 CockpitMode.MINIMAL -> MinimalDashboard(
                     settings = settings,
                     gnss = gnss,
+                    basicGnss = basicGnss,
                     dynamics = dynamics,
-                    rideStats = rideStats
+                    rideStats = rideStats,
+                    isLandscape = isLandscape
                 )
             }
         }
@@ -172,10 +183,11 @@ fun CockpitScreen(
         // Large accessible Ride Recording Control Bar
         RideControlBar(
             recordingState = rideStats.state,
+            isCompact = isLandscape,
             onStart = onStartRide,
             onPauseResume = onPauseResumeRide,
             onStop = onStopRide,
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = if (isLandscape) 4.dp else 8.dp)
         )
     }
 }
@@ -253,27 +265,25 @@ private fun CockpitModeSwitcher(
 private fun TelemetryDashboard(
     settings: UserSettings,
     gnss: GnssState,
+    basicGnss: BasicGnssTelemetry = BasicGnssTelemetry(),
     dynamics: VehicleDynamicsState,
     rideStats: ActiveRideStats,
     isLandscape: Boolean
 ) {
     val isImperial = settings.unitSystem == UnitSystem.IMPERIAL
-    val speedVal = if (isImperial) dynamics.speedKmh * 0.621371f else dynamics.speedKmh
+    val rawSpeedKmh = basicGnss.speedKmh ?: dynamics.speedKmh ?: 0f
+    val speedVal = if (isImperial) rawSpeedKmh * 0.621371f else rawSpeedKmh
     val maxGauge = if (isImperial) 120f else 180f
     val unitLabel = if (isImperial) "MPH" else "KM/H"
     val accText = when (gnss.fixStatus) {
-        com.roadsense.app.core.model.GnssFixStatus.FIX_3D ->
-            String.format(Locale.US, "3D FIX • ±%.1f m", gnss.accuracyM)
-        com.roadsense.app.core.model.GnssFixStatus.FIX_2D ->
-            String.format(Locale.US, "2D FIX • ±%.1f m", gnss.accuracyM)
-        com.roadsense.app.core.model.GnssFixStatus.SEARCHING ->
-            "SEARCHING (${gnss.satellitesUsed}/${gnss.satellitesInView})"
-        com.roadsense.app.core.model.GnssFixStatus.DEAD_RECKONING ->
-            String.format(Locale.US, "DR • ±%.0f m", dynamics.deadReckoningDriftM)
-        com.roadsense.app.core.model.GnssFixStatus.DISABLED ->
-            "GNSS OFF"
-        com.roadsense.app.core.model.GnssFixStatus.NO_PERMISSION ->
-            "NO PERMISSION"
+        GnssFixStatus.FIX_3D -> String.format(Locale.US, "3D FIX • ±%.1f m", gnss.accuracyM)
+        GnssFixStatus.FIX_2D -> String.format(Locale.US, "2D FIX • ±%.1f m", gnss.accuracyM)
+        GnssFixStatus.STALE -> "GNSS STALE"
+        GnssFixStatus.LOST -> "GNSS LOST"
+        GnssFixStatus.SEARCHING -> "SEARCHING (${gnss.satellitesUsed}/${gnss.satellitesInView})"
+        GnssFixStatus.INERTIAL_SPEED_ESTIMATE -> String.format(Locale.US, "INERTIAL ±%.0f km/h", dynamics.inertialUncertaintyKmh)
+        GnssFixStatus.DISABLED -> "GNSS OFF"
+        GnssFixStatus.NO_PERMISSION -> "NO PERMISSION"
     }
 
     val visibleCards = settings.enabledTelemetryCards.filter { card ->
@@ -331,6 +341,7 @@ private fun TelemetryCardGrid(
     cards: List<TelemetryCardType>,
     settings: UserSettings,
     gnss: GnssState,
+    basicGnss: BasicGnssTelemetry = BasicGnssTelemetry(),
     dynamics: VehicleDynamicsState,
     rideStats: ActiveRideStats,
     modifier: Modifier = Modifier
@@ -349,43 +360,54 @@ private fun TelemetryCardGrid(
             when (card) {
                 TelemetryCardType.LEAN_ANGLE -> TelemetryCard(
                     label = card.label,
-                    value = if (settings.calibration.isFixedMount) {
-                        String.format(Locale.US, "%.1f°", abs(dynamics.leanAngleDeg))
-                    } else "Mount req.",
+                    value = dynamics.leanAngleDeg?.let { String.format(Locale.US, "%.1f°", abs(it)) } ?: "—",
+                    subtitle = if (dynamics.leanAngleDeg == null) availabilityLabel(dynamics.leanAvailability) else null,
                     icon = Icons.Outlined.Explore,
                     confidence = dynamics.leanConfidence
                 )
                 TelemetryCardType.G_FORCE -> TelemetryCard(
                     label = card.label,
-                    value = String.format(Locale.US, "%.2f G", dynamics.combinedG),
+                    value = dynamics.combinedG?.let { String.format(Locale.US, "%.2f G", it) } ?: "—",
+                    subtitle = if (dynamics.combinedG == null) availabilityLabel(dynamics.gForceAvailability) else null,
                     icon = Icons.Outlined.Speed
                 )
                 TelemetryCardType.LONGITUDINAL_G -> TelemetryCard(
                     label = card.label,
-                    value = String.format(Locale.US, "%+.2f G", dynamics.longitudinalG),
+                    value = dynamics.longitudinalG?.let { String.format(Locale.US, "%+.2f G", it) } ?: "—",
+                    subtitle = if (dynamics.longitudinalG == null) availabilityLabel(dynamics.gForceAvailability) else null,
                     icon = Icons.Outlined.Speed
                 )
                 TelemetryCardType.LATERAL_G -> TelemetryCard(
                     label = card.label,
-                    value = String.format(Locale.US, "%.2f G", abs(dynamics.lateralG)),
+                    value = dynamics.lateralG?.let { String.format(Locale.US, "%.2f G", abs(it)) } ?: "—",
+                    subtitle = if (dynamics.lateralG == null) availabilityLabel(dynamics.gForceAvailability) else null,
                     icon = Icons.Outlined.Explore
                 )
                 TelemetryCardType.ALTITUDE -> {
-                    val altVal = if (isImperial) gnss.altitudeM * 3.28084 else gnss.altitudeM
+                    val altM = gnss.altitudeM
+                    val altVal = altM?.let { if (isImperial) it * 3.28084 else it }
                     val unit = if (isImperial) "ft" else "m"
+                    val refLabel = when (gnss.altitudeReferenceSystem) {
+                        com.roadsense.app.core.model.AltitudeReferenceSystem.MSL_ORTHOMETRIC -> "MSL"
+                        com.roadsense.app.core.model.AltitudeReferenceSystem.WGS84_ELLIPSOID -> "WGS84"
+                        else -> null
+                    }
                     TelemetryCard(
                         label = card.label,
-                        value = if (gnss.hasAltitude) String.format(Locale.US, "%.0f %s", altVal, unit) else "—",
+                        value = altVal?.let { String.format(Locale.US, "%.0f %s", it, unit) } ?: "—",
+                        subtitle = if (altVal == null) "Unavailable" else refLabel,
                         icon = Icons.Outlined.Terrain
                     )
                 }
                 TelemetryCardType.ROAD_GRADIENT -> TelemetryCard(
                     label = card.label,
-                    value = String.format(Locale.US, "%+.1f%%", dynamics.roadGradientPct),
+                    value = dynamics.roadGradientPct?.let { String.format(Locale.US, "%+.1f%%", it) } ?: "—",
+                    subtitle = if (dynamics.roadGradientPct == null) availabilityLabel(dynamics.gradientAvailability) else null,
                     icon = Icons.Outlined.Landscape,
                     confidence = dynamics.gradientConfidence
                 )
                 TelemetryCardType.ROAD_SURFACE -> {
+                    val fixedMounted = settings.calibration.isFixedMount && settings.calibration.isCalibrated
                     val color = when (dynamics.roadSurface) {
                         RoadSurfaceQuality.SMOOTH -> palette.normal
                         RoadSurfaceQuality.MODERATE -> palette.warning
@@ -394,9 +416,10 @@ private fun TelemetryCardGrid(
                     }
                     TelemetryCard(
                         label = card.label,
-                        value = dynamics.roadSurface.name.lowercase().replaceFirstChar { it.uppercase() },
+                        value = if (!fixedMounted) "—" else dynamics.roadSurface.name.lowercase().replaceFirstChar { it.uppercase() },
+                        subtitle = if (!fixedMounted) "Requires fixed mount" else null,
                         icon = Icons.Outlined.Vibration,
-                        valueColor = color
+                        valueColor = if (fixedMounted) color else palette.textSecondary
                     )
                 }
                 TelemetryCardType.AVG_SPEED -> {
@@ -445,6 +468,7 @@ private fun TelemetryCardGrid(
 private fun RoadViewDashboard(
     settings: UserSettings,
     gnss: GnssState,
+    basicGnss: BasicGnssTelemetry = BasicGnssTelemetry(),
     dynamics: VehicleDynamicsState,
     routePoints: List<Triple<Double, Double, RoadSurfaceQuality>>,
     allow3dMap: Boolean,
@@ -456,14 +480,15 @@ private fun RoadViewDashboard(
     var follow by remember { mutableStateOf(true) }
 
     val isImperial = settings.unitSystem == UnitSystem.IMPERIAL
-    val speedVal = if (isImperial) dynamics.speedKmh * 0.621371f else dynamics.speedKmh
+    val rawSpeedKmh = basicGnss.speedKmh ?: dynamics.speedKmh ?: 0f
+    val speedVal = if (isImperial) rawSpeedKmh * 0.621371f else rawSpeedKmh
 
     Box(modifier = Modifier.fillMaxSize()) {
         RoadSenseMapView(
             latitude = gnss.latitude,
             longitude = gnss.longitude,
-            bearingDeg = dynamics.headingDeg,
-            speedKmh = dynamics.speedKmh,
+            bearingDeg = dynamics.headingDeg ?: basicGnss.courseDeg ?: 0f,
+            speedKmh = rawSpeedKmh,
             is3dEnabled = is3d,
             headingUp = headingUp,
             followVehicle = follow,
@@ -554,6 +579,7 @@ private fun RoadViewDashboard(
 private fun HybridDashboard(
     settings: UserSettings,
     gnss: GnssState,
+    basicGnss: BasicGnssTelemetry = BasicGnssTelemetry(),
     dynamics: VehicleDynamicsState,
     rideStats: ActiveRideStats,
     routePoints: List<Triple<Double, Double, RoadSurfaceQuality>>,
@@ -563,9 +589,11 @@ private fun HybridDashboard(
 ) {
     val palette = LocalRoadSensePalette.current
     val isImperial = settings.unitSystem == UnitSystem.IMPERIAL
-    val speedVal = if (isImperial) dynamics.speedKmh * 0.621371f else dynamics.speedKmh
+    val rawSpeedKmh = basicGnss.speedKmh ?: dynamics.speedKmh ?: 0f
+    val speedVal = if (isImperial) rawSpeedKmh * 0.621371f else rawSpeedKmh
     val distVal = if (isImperial) rideStats.distanceMeters / 1609.34 else rideStats.distanceMeters / 1000.0
     val distUnit = if (isImperial) "mi" else "km"
+    val headingDeg = dynamics.headingDeg ?: basicGnss.courseDeg ?: 0f
 
     if (isLandscape) {
         // Dedicated Landscape Hybrid: Left = Speedometer + Telemetry, Right = Large Map
@@ -574,7 +602,10 @@ private fun HybridDashboard(
             horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Column(
-                modifier = Modifier.weight(0.42f).fillMaxHeight(),
+                modifier = Modifier
+                    .weight(0.42f)
+                    .fillMaxHeight()
+                    .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 RoadSenseCard(modifier = Modifier.fillMaxWidth()) {
@@ -596,7 +627,7 @@ private fun HybridDashboard(
                             )
                         }
                         Text(
-                            text = cardinalHeading(dynamics.headingDeg),
+                            text = cardinalHeading(headingDeg),
                             style = MaterialTheme.typography.titleMedium,
                             color = palette.accent
                         )
@@ -606,15 +637,15 @@ private fun HybridDashboard(
                     TelemetryCard(
                         label = if (settings.vehicleType == VehicleType.TWO_WHEELER) "Lean" else "Lat G",
                         value = if (settings.vehicleType == VehicleType.TWO_WHEELER) {
-                            String.format(Locale.US, "%.1f°", abs(dynamics.leanAngleDeg))
+                            dynamics.leanAngleDeg?.let { String.format(Locale.US, "%.1f°", abs(it)) } ?: "—"
                         } else {
-                            String.format(Locale.US, "%.2f G", abs(dynamics.lateralG))
+                            dynamics.lateralG?.let { String.format(Locale.US, "%.2f G", abs(it)) } ?: "—"
                         },
                         modifier = Modifier.weight(1f)
                     )
                     TelemetryCard(
                         label = "G-Force",
-                        value = String.format(Locale.US, "%.2f G", dynamics.combinedG),
+                        value = dynamics.combinedG?.let { String.format(Locale.US, "%.2f G", it) } ?: "—",
                         modifier = Modifier.weight(1f)
                     )
                 }
@@ -634,8 +665,8 @@ private fun HybridDashboard(
             RoadSenseMapView(
                 latitude = gnss.latitude,
                 longitude = gnss.longitude,
-                bearingDeg = dynamics.headingDeg,
-                speedKmh = dynamics.speedKmh,
+                bearingDeg = headingDeg,
+                speedKmh = rawSpeedKmh,
                 is3dEnabled = allow3dMap && settings.prefer3dMap,
                 headingUp = true,
                 followVehicle = true,
@@ -665,8 +696,8 @@ private fun HybridDashboard(
                 RoadSenseMapView(
                     latitude = gnss.latitude,
                     longitude = gnss.longitude,
-                    bearingDeg = dynamics.headingDeg,
-                    speedKmh = dynamics.speedKmh,
+                    bearingDeg = headingDeg,
+                    speedKmh = rawSpeedKmh,
                     is3dEnabled = allow3dMap && settings.prefer3dMap,
                     headingUp = true,
                     followVehicle = true,
@@ -699,15 +730,20 @@ private fun HybridDashboard(
                 TelemetryCard(
                     label = if (settings.vehicleType == VehicleType.TWO_WHEELER) "Lean angle" else "G-Force",
                     value = if (settings.vehicleType == VehicleType.TWO_WHEELER) {
-                        String.format(Locale.US, "%.1f°", abs(dynamics.leanAngleDeg))
+                        dynamics.leanAngleDeg?.let { String.format(Locale.US, "%.1f°", abs(it)) } ?: "—"
                     } else {
-                        String.format(Locale.US, "%.2f G", dynamics.combinedG)
+                        dynamics.combinedG?.let { String.format(Locale.US, "%.2f G", it) } ?: "—"
                     },
                     modifier = Modifier.weight(1f)
                 )
                 TelemetryCard(
                     label = "Altitude",
-                    value = if (gnss.hasAltitude) String.format(Locale.US, "%.0f m", gnss.altitudeM) else "—",
+                    value = gnss.altitudeM?.let {
+                        val v = if (isImperial) it * 3.28084 else it
+                        val u = if (isImperial) "ft" else "m"
+                        String.format(Locale.US, "%.0f %s", v, u)
+                    } ?: "—",
+                    subtitle = if (gnss.altitudeM != null && gnss.altitudeReferenceSystem == com.roadsense.app.core.model.AltitudeReferenceSystem.MSL_ORTHOMETRIC) "MSL" else null,
                     modifier = Modifier.weight(1f)
                 )
             }
@@ -731,78 +767,146 @@ private fun HybridDashboard(
 private fun MinimalDashboard(
     settings: UserSettings,
     gnss: GnssState,
+    basicGnss: BasicGnssTelemetry = BasicGnssTelemetry(),
     dynamics: VehicleDynamicsState,
-    rideStats: ActiveRideStats
+    rideStats: ActiveRideStats,
+    isLandscape: Boolean = false
 ) {
     val isImperial = settings.unitSystem == UnitSystem.IMPERIAL
-    val speedVal = if (isImperial) dynamics.speedKmh * 0.621371f else dynamics.speedKmh
+    val rawSpeedKmh = basicGnss.speedKmh ?: 0f
+    val speedVal = if (isImperial) rawSpeedKmh * 0.621371f else rawSpeedKmh
     val distVal = if (isImperial) rideStats.distanceMeters / 1609.34 else rideStats.distanceMeters / 1000.0
+    val headingText = (basicGnss.courseDeg ?: dynamics.headingDeg)?.let { cardinalHeading(it) } ?: "—"
+    val gnssTime = if (gnss.timestampMs > 0L && (gnss.fixStatus == GnssFixStatus.FIX_2D || gnss.fixStatus == GnssFixStatus.FIX_3D)) {
+        com.roadsense.app.ui.components.formatGnssTime(gnss.timestampMs)
+    } else {
+        when (gnss.fixStatus) {
+            GnssFixStatus.SEARCHING -> "SEARCHING"
+            GnssFixStatus.DISABLED -> "OFF"
+            GnssFixStatus.NO_PERMISSION -> "NO PERM"
+            GnssFixStatus.STALE -> "STALE"
+            GnssFixStatus.LOST -> "LOST"
+            else -> "EST"
+        }
+    }
 
-    Column(
-        modifier = Modifier.fillMaxSize().background(Color.Black).padding(24.dp),
-        verticalArrangement = Arrangement.Center,
-        horizontalAlignment = Alignment.CenterHorizontally
-    ) {
-        Text(
-            text = speedVal.toInt().toString(),
-            style = MaterialTheme.typography.displayLarge.copy(fontSize = 112.sp, lineHeight = 116.sp),
-            color = RoadSenseColors.RacingOrange
-        )
-        Text(
-            text = if (isImperial) "MPH • ${cardinalHeading(dynamics.headingDeg)}" else "KM/H • ${cardinalHeading(dynamics.headingDeg)}",
-            style = MaterialTheme.typography.titleMedium,
-            color = RoadSenseColors.TextSecondaryDark
-        )
-        Spacer(modifier = Modifier.height(32.dp))
+    if (isLandscape) {
         Row(
-            horizontalArrangement = Arrangement.spacedBy(32.dp),
-            verticalAlignment = Alignment.CenterVertically
+            modifier = Modifier.fillMaxSize().background(Color.Black).padding(horizontal = 24.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceEvenly
         ) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Text(
-                    text = String.format(Locale.US, "%.2f", distVal),
-                    style = MaterialTheme.typography.headlineLarge,
-                    color = RoadSenseColors.TextPrimaryDark
+                    text = speedVal.toInt().toString(),
+                    style = MaterialTheme.typography.displayLarge.copy(fontSize = 86.sp, lineHeight = 88.sp),
+                    color = RoadSenseColors.RacingOrange
                 )
                 Text(
-                    text = if (isImperial) "MILES" else "KM",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = RoadSenseColors.TextSecondaryDark
-                )
-            }
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text(
-                    text = formatDuration(rideStats.totalDurationMs),
-                    style = MaterialTheme.typography.headlineLarge,
-                    color = RoadSenseColors.TextPrimaryDark
-                )
-                Text(
-                    text = "DURATION",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = RoadSenseColors.TextSecondaryDark
-                )
-            }
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                val gnssTime = if (gnss.timestampMs > 0L && (gnss.fixStatus == com.roadsense.app.core.model.GnssFixStatus.FIX_2D || gnss.fixStatus == com.roadsense.app.core.model.GnssFixStatus.FIX_3D)) {
-                    com.roadsense.app.ui.components.formatGnssTime(gnss.timestampMs)
-                } else {
-                    when (gnss.fixStatus) {
-                        com.roadsense.app.core.model.GnssFixStatus.SEARCHING -> "SEARCHING"
-                        com.roadsense.app.core.model.GnssFixStatus.DISABLED -> "OFF"
-                        com.roadsense.app.core.model.GnssFixStatus.NO_PERMISSION -> "NO PERM"
-                        else -> "DR"
-                    }
-                }
-                Text(
-                    text = gnssTime,
+                    text = if (isImperial) "MPH • $headingText" else "KM/H • $headingText",
                     style = MaterialTheme.typography.titleMedium,
-                    color = RoadSenseColors.NormalGreen
-                )
-                Text(
-                    text = if (gnss.timestampMs > 0L) "GNSS TIME" else "GNSS",
-                    style = MaterialTheme.typography.labelSmall,
                     color = RoadSenseColors.TextSecondaryDark
                 )
+            }
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(28.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(
+                        text = String.format(Locale.US, "%.2f", distVal),
+                        style = MaterialTheme.typography.headlineLarge,
+                        color = RoadSenseColors.TextPrimaryDark
+                    )
+                    Text(
+                        text = if (isImperial) "MILES" else "KM",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = RoadSenseColors.TextSecondaryDark
+                    )
+                }
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(
+                        text = formatDuration(rideStats.totalDurationMs),
+                        style = MaterialTheme.typography.headlineLarge,
+                        color = RoadSenseColors.TextPrimaryDark
+                    )
+                    Text(
+                        text = "DURATION",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = RoadSenseColors.TextSecondaryDark
+                    )
+                }
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(
+                        text = gnssTime,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = RoadSenseColors.NormalGreen
+                    )
+                    Text(
+                        text = if (gnss.timestampMs > 0L) "GNSS TIME" else "GNSS",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = RoadSenseColors.TextSecondaryDark
+                    )
+                }
+            }
+        }
+    } else {
+        Column(
+            modifier = Modifier.fillMaxSize().background(Color.Black).padding(24.dp),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Text(
+                text = speedVal.toInt().toString(),
+                style = MaterialTheme.typography.displayLarge.copy(fontSize = 112.sp, lineHeight = 116.sp),
+                color = RoadSenseColors.RacingOrange
+            )
+            Text(
+                text = if (isImperial) "MPH • $headingText" else "KM/H • $headingText",
+                style = MaterialTheme.typography.titleMedium,
+                color = RoadSenseColors.TextSecondaryDark
+            )
+            Spacer(modifier = Modifier.height(32.dp))
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(32.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(
+                        text = String.format(Locale.US, "%.2f", distVal),
+                        style = MaterialTheme.typography.headlineLarge,
+                        color = RoadSenseColors.TextPrimaryDark
+                    )
+                    Text(
+                        text = if (isImperial) "MILES" else "KM",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = RoadSenseColors.TextSecondaryDark
+                    )
+                }
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(
+                        text = formatDuration(rideStats.totalDurationMs),
+                        style = MaterialTheme.typography.headlineLarge,
+                        color = RoadSenseColors.TextPrimaryDark
+                    )
+                    Text(
+                        text = "DURATION",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = RoadSenseColors.TextSecondaryDark
+                    )
+                }
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(
+                        text = gnssTime,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = RoadSenseColors.NormalGreen
+                    )
+                    Text(
+                        text = if (gnss.timestampMs > 0L) "GNSS TIME" else "GNSS",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = RoadSenseColors.TextSecondaryDark
+                    )
+                }
             }
         }
     }
@@ -811,12 +915,14 @@ private fun MinimalDashboard(
 @Composable
 private fun RideControlBar(
     recordingState: RecordingState,
+    isCompact: Boolean = false,
     onStart: () -> Unit,
     onPauseResume: () -> Unit,
     onStop: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val palette = LocalRoadSensePalette.current
+    val btnHeight = if (isCompact) 42.dp else 54.dp
     if (recordingState == RecordingState.IDLE) {
         Button(
             onClick = onStart,
@@ -825,13 +931,14 @@ private fun RideControlBar(
                 contentColor = Color.Black
             ),
             shape = RoundedCornerShape(14.dp),
-            modifier = modifier.fillMaxWidth().height(54.dp)
+            modifier = modifier.fillMaxWidth().height(btnHeight)
         ) {
             Icon(Icons.Outlined.PlayArrow, contentDescription = null)
             Spacer(modifier = Modifier.width(8.dp))
             Text("Start ride", style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold))
         }
     } else {
+        val activeHeight = if (isCompact) 42.dp else 52.dp
         Row(
             modifier = modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -843,7 +950,7 @@ private fun RideControlBar(
                     contentColor = palette.textPrimary
                 ),
                 shape = RoundedCornerShape(14.dp),
-                modifier = Modifier.weight(1f).height(52.dp)
+                modifier = Modifier.weight(1f).height(activeHeight)
             ) {
                 Icon(
                     imageVector = if (recordingState == RecordingState.RECORDING) Icons.Outlined.Pause else Icons.Outlined.PlayArrow,
@@ -859,7 +966,7 @@ private fun RideControlBar(
                     contentColor = Color.Black
                 ),
                 shape = RoundedCornerShape(14.dp),
-                modifier = Modifier.weight(1f).height(52.dp)
+                modifier = Modifier.weight(1f).height(activeHeight)
             ) {
                 Icon(Icons.Outlined.Stop, contentDescription = null)
                 Spacer(modifier = Modifier.width(6.dp))
@@ -867,4 +974,16 @@ private fun RideControlBar(
             }
         }
     }
+}
+
+private fun availabilityLabel(state: AvailabilityState): String = when (state) {
+    AvailabilityState.REQUIRES_FIXED_MOUNT -> "Requires fixed mount"
+    AvailabilityState.UNCALIBRATED -> "Uncalibrated"
+    AvailabilityState.STALE -> "Stale"
+    AvailabilityState.INSUFFICIENT_DATA -> "Insufficient data"
+    AvailabilityState.DISABLED_BY_POWER_POLICY -> "Power policy"
+    AvailabilityState.DISABLED_BY_USER -> "Disabled"
+    AvailabilityState.UNSUPPORTED_HARDWARE -> "Unsupported"
+    AvailabilityState.LEGACY_UNKNOWN -> "Legacy ride"
+    else -> "Unavailable"
 }

@@ -99,8 +99,8 @@ fun RoadScreen(
             RoadSenseMapView(
                 latitude = gnss.latitude,
                 longitude = gnss.longitude,
-                bearingDeg = dynamics.headingDeg,
-                speedKmh = dynamics.speedKmh,
+                bearingDeg = dynamics.headingDeg ?: 0f,
+                speedKmh = dynamics.speedKmh ?: 0f,
                 is3dEnabled = false,
                 headingUp = true,
                 followVehicle = true,
@@ -136,25 +136,28 @@ fun RoadScreen(
                         style = MaterialTheme.typography.bodyMedium,
                         color = palette.textSecondary
                     )
+                    val score = roadSummary.comfortScore
                     val rating = when {
-                        roadSummary.comfortScore >= 75 -> "Good"
-                        roadSummary.comfortScore >= 45 -> "Moderate"
+                        score == null -> "Collecting…"
+                        score >= 75 -> "Good"
+                        score >= 45 -> "Moderate"
                         else -> "Rough"
                     }
                     val ratingColor = when {
-                        roadSummary.comfortScore >= 75 -> palette.normal
-                        roadSummary.comfortScore >= 45 -> palette.warning
+                        score == null -> palette.textSecondary
+                        score >= 75 -> palette.normal
+                        score >= 45 -> palette.warning
                         else -> palette.critical
                     }
                     Text(
-                        text = "${roadSummary.comfortScore}/100 • $rating",
+                        text = if (score != null) "$score/100 • $rating" else "— • $rating",
                         style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                         color = ratingColor
                     )
                 }
                 Spacer(modifier = Modifier.height(8.dp))
                 LinearProgressIndicator(
-                    progress = { roadSummary.comfortScore / 100f },
+                    progress = { (roadSummary.comfortScore ?: 0) / 100f },
                     modifier = Modifier.fillMaxWidth().height(7.dp).clip(RoundedCornerShape(4.dp)),
                     color = palette.normal,
                     trackColor = palette.border

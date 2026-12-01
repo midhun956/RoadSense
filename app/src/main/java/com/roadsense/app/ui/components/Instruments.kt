@@ -3,6 +3,7 @@ package com.roadsense.app.ui.components
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
@@ -63,18 +64,24 @@ fun SpeedometerGauge(
     )
 
     Column(
-        modifier = modifier.fillMaxWidth(),
-        horizontalAlignment = Alignment.CenterHorizontally
+        modifier = modifier,
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
     ) {
-        Box(
+        BoxWithConstraints(
             modifier = Modifier
-                .fillMaxWidth()
-                .aspectRatio(1.18f),
+                .weight(1f, fill = false)
+                .aspectRatio(1.18f, matchHeightConstraintsFirst = true),
             contentAlignment = Alignment.Center
         ) {
-            Canvas(modifier = Modifier.fillMaxSize().padding(12.dp)) {
+            val dialSizeDp = minOf(maxWidth.value, maxHeight.value)
+            val speedFontSp = (dialSizeDp * 0.25f).coerceIn(34f, 72f).sp
+            val unitFontSp = (dialSizeDp * 0.055f).coerceIn(10f, 13f).sp
+            val showTickLabels = dialSizeDp >= 165f
+
+            Canvas(modifier = Modifier.fillMaxSize().padding(if (dialSizeDp < 180f) 6.dp else 12.dp)) {
                 val diameter = minOf(size.width, size.height)
-                val strokePx = 15.dp.toPx()
+                val strokePx = if (dialSizeDp < 180f) 10.dp.toPx() else 15.dp.toPx()
                 val topLeft = Offset((size.width - diameter) / 2f, (size.height - diameter) / 2f)
                 val arcSize = Size(diameter, diameter)
                 val startAngle = 135f
@@ -113,7 +120,7 @@ fun SpeedometerGauge(
                 val totalSteps = majorCount * minorPerMajor
                 val labelPaint = android.graphics.Paint().apply {
                     color = textSecondaryArgb
-                    textSize = 12.sp.toPx()
+                    textSize = if (dialSizeDp < 210f) 10.sp.toPx() else 12.sp.toPx()
                     textAlign = android.graphics.Paint.Align.CENTER
                     isAntiAlias = true
                 }
@@ -123,19 +130,24 @@ fun SpeedometerGauge(
                     val deg = startAngle + frac * sweepTotal
                     val rad = deg * PI.toFloat() / 180f
                     val isMajor = i % minorPerMajor == 0
-                    val innerR = outerR - if (isMajor) 14.dp.toPx() else 7.dp.toPx()
+                    val tickLen = if (dialSizeDp < 180f) {
+                        if (isMajor) 9.dp.toPx() else 5.dp.toPx()
+                    } else {
+                        if (isMajor) 14.dp.toPx() else 7.dp.toPx()
+                    }
+                    val innerR = outerR - tickLen
                     val p1 = Offset(center.x + cos(rad) * outerR, center.y + sin(rad) * outerR)
                     val p2 = Offset(center.x + cos(rad) * innerR, center.y + sin(rad) * innerR)
                     drawLine(
                         color = if (isMajor) palette.textSecondary else palette.border,
                         start = p1,
                         end = p2,
-                        strokeWidth = if (isMajor) 2.2.dp.toPx() else 1.2.dp.toPx(),
+                        strokeWidth = if (isMajor) 2.dp.toPx() else 1.dp.toPx(),
                         cap = StrokeCap.Round
                     )
 
-                    if (isMajor) {
-                        val labelR = innerR - 14.dp.toPx()
+                    if (isMajor && showTickLabels) {
+                        val labelR = innerR - 13.dp.toPx()
                         val lx = center.x + cos(rad) * labelR
                         val ly = center.y + sin(rad) * labelR + 4.dp.toPx()
                         val tickVal = ((frac * maxSpeed).toInt()).toString()
@@ -151,14 +163,15 @@ fun SpeedometerGauge(
                 Text(
                     text = speedValue.toInt().toString(),
                     style = MaterialTheme.typography.displayLarge.copy(
-                        fontSize = 72.sp,
+                        fontSize = speedFontSp,
+                        lineHeight = speedFontSp,
                         fontWeight = FontWeight.Bold
                     ),
                     color = palette.textPrimary
                 )
                 Text(
                     text = unitLabel,
-                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 13.sp),
+                    style = MaterialTheme.typography.labelSmall.copy(fontSize = unitFontSp),
                     color = palette.textSecondary
                 )
             }

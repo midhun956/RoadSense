@@ -6,11 +6,13 @@ import com.roadsense.app.core.math.HighPassFilter
 import com.roadsense.app.core.math.LowPassFilter
 import com.roadsense.app.core.math.Quaternion
 import com.roadsense.app.core.math.Vec3
+import com.roadsense.app.core.model.AvailabilityState
 import com.roadsense.app.core.model.MountingCalibration
 import com.roadsense.app.core.model.RoadEventType
 import com.roadsense.app.core.model.RoadSurfaceQuality
 import com.roadsense.app.core.model.VehicleType
 import com.roadsense.app.hardware.location.GnssLocationEngine
+import com.roadsense.app.hardware.location.GnssLocationSample
 import com.roadsense.app.hardware.sensor.CentralizedSensorManager
 import com.roadsense.app.hardware.sensor.SensorSample
 import com.roadsense.app.hardware.sensor.SensorSubscriptionRequest
@@ -41,15 +43,21 @@ data class DetectedRoadEvent(
 
 data class RoadIntelligenceSummary(
     val currentSurface: RoadSurfaceQuality = RoadSurfaceQuality.UNKNOWN,
-    val comfortScore: Int = 100,
+    val comfortScore: Int? = null,
+    val comfortAvailability: AvailabilityState = AvailabilityState.INSUFFICIENT_DATA,
     val potholeCount: Int = 0,
     val bumpCount: Int = 0,
+    val validWindowCount: Int = 0,
     val recentEvents: List<DetectedRoadEvent> = emptyList()
 )
 
 /**
- * Experimental road quality & impact detector using band-pass filtered (1.5–10 Hz)
- * vehicle-vertical acceleration, adaptive engine-vibration rejection, and vehicle-type thresholds.
+ * Experimental road quality & impact detector using:
+ * - Time-based 1.0-second rolling-sum RMS windows (rate-independent, zero-allocation)
+ * - 1.5–10.0 Hz band-pass vertical acceleration to reject engine vibration
+ * - Multi-sample impact waveform classification (POTHOLE, SPEED_BREAKER, BUMP, UNKNOWN_IMPACT)
+ * - Minimum valid coverage (>= 10 windows) before publishing a comfort score
+ * - Timestamp-synchronized GNSS position interpolation
  */
 class RoadIntelligenceEngine(
     private val sensorManager: CentralizedSensorManager,
@@ -59,6 +67,9 @@ class RoadIntelligenceEngine(
     companion object {
         private const val GRAVITY = 9.80665f
         private const val CONSUMER_ID = "RoadIntelligenceEngine"
+        private const val RMS_WINDOW_NS = 1_000_000_000L
+        private const val MIN_WINDOWS_FOR_COMFORT = 10
+        private const val IMPACT_CAPTURE_NS = 320_000_000L
     }
 
     private val _summary = MutableStateFlow(RoadIntelligenceSummary())
@@ -70,17 +81,30 @@ class RoadIntelligenceEngine(
     private var calibration = MountingCalibration()
     private var qDevToVeh = Quaternion.IDENTITY
 
-    // Band-pass (1.5 Hz – 10.0 Hz) isolates suspension road impacts and rejects >12 Hz engine vibration
     private val highPassVert = HighPassFilter(cutoffHz = 1.5f)
     private val lowPassVert = LowPassFilter(cutoffHz = 10.0f)
     private val lowPassLong = LowPassFilter(cutoffHz = 2.0f)
 
-    private val rmsWindow = FloatRingBuffer(50) // ~1 second at 50 Hz
-    private val impactWaveform = FloatRingBuffer(32)
+    private val impactWaveform = FloatRingBuffer(36)
+    private val gnssHistory = ArrayDeque<GnssLocationSample>(16)
 
-    private var job: Job? = null
+    private var sensorJob: Job? = null
+    private var gnssJob: Job? = null
     private var lastTsNs = 0L
-    private var lastEventMs = 0L
+
+    // Rolling-sum 1.0s RMS state
+    private var windowStartNs = 0L
+    private var windowSumSq = 0.0
+    private var windowSampleCount = 0
+
+    // Impact waveform capture state
+    private var capturingImpact = false
+    private var impactStartNs = 0L
+    private var impactPosPeak = 0f
+    private var impactNegPeak = 0f
+    private var impactSpeedMs = 0f
+    private var lastEventNs = 0L
+
     private var totalWindows = 0
     private var comfortSum = 0.0
     private var currentRmsG = 0.05f
@@ -91,7 +115,7 @@ class RoadIntelligenceEngine(
     }
 
     fun start() {
-        if (job != null) return
+        if (sensorJob != null) return
         sensorManager.subscribe(
             SensorSubscriptionRequest(
                 consumerId = CONSUMER_ID,
@@ -100,7 +124,15 @@ class RoadIntelligenceEngine(
                 requestedHz = 50
             )
         )
-        job = scope.launch(Dispatchers.Default) {
+        gnssJob = scope.launch(Dispatchers.Default) {
+            gnssEngine.locationSamples.collect { sample ->
+                synchronized(gnssHistory) {
+                    if (gnssHistory.size >= 16) gnssHistory.removeFirst()
+                    gnssHistory.addLast(sample)
+                }
+            }
+        }
+        sensorJob = scope.launch(Dispatchers.Default) {
             sensorManager.samples.collect { sample ->
                 if (sample.sensorType == Sensor.TYPE_ACCELEROMETER) {
                     processAccel(sample)
@@ -111,15 +143,21 @@ class RoadIntelligenceEngine(
 
     fun stop() {
         sensorManager.unsubscribeAllForConsumer(CONSUMER_ID)
-        job?.cancel()
-        job = null
+        sensorJob?.cancel()
+        sensorJob = null
+        gnssJob?.cancel()
+        gnssJob = null
     }
 
     fun resetSession() {
-        rmsWindow.clear()
+        windowStartNs = 0L
+        windowSumSq = 0.0
+        windowSampleCount = 0
         totalWindows = 0
         comfortSum = 0.0
         currentRmsG = 0.05f
+        capturingImpact = false
+        synchronized(gnssHistory) { gnssHistory.clear() }
         _summary.value = RoadIntelligenceSummary()
     }
 
@@ -129,7 +167,7 @@ class RoadIntelligenceEngine(
         if (dt <= 0f || dt > 0.5f) return
 
         val gnss = gnssEngine.gnssState.value
-        if (gnss.speedMs < 2.8f || !calibration.isFixedMount) {
+        if (!gnss.hasPosition || gnss.speedMs < 2.8f || !calibration.isFixedMount || !calibration.isCalibrated) {
             return
         }
 
@@ -140,62 +178,79 @@ class RoadIntelligenceEngine(
         val vertG = bpVertMs2 / GRAVITY
         val longG = lowPassLong.update(veh.y / GRAVITY, dt)
 
-        rmsWindow.push(vertG)
         impactWaveform.push(vertG)
 
-        // Subtract calibrated idle vibration + extra margin during aggressive engine acceleration
         val idleBaselineG = (calibration.idleVibrationRms / GRAVITY).coerceIn(0f, 0.20f)
         val accelVibrationMarginG = (abs(longG) * 0.25f).coerceIn(0f, 0.15f)
         val effectiveBaselineG = idleBaselineG + accelVibrationMarginG
         val excessVertG = (abs(vertG) - effectiveBaselineG).coerceAtLeast(0f)
 
         val isTwoWheeler = calibration.vehicleType == VehicleType.TWO_WHEELER
-        val potholeThreshG = if (isTwoWheeler) 1.35f else 1.00f
         val bumpThreshG = if (isTwoWheeler) 0.85f else 0.62f
-
-        // Require a sharp transient impulse (crest factor > 2.3x RMS) so continuous engine buzz never triggers bumps
         val isTransientImpulse = excessVertG > (currentRmsG * 2.3f).coerceAtLeast(bumpThreshG)
 
-        val nowMs = System.currentTimeMillis()
-        if (excessVertG >= bumpThreshG && isTransientImpulse && (nowMs - lastEventMs) > 1500L) {
-            lastEventMs = nowMs
-            val isPothole = vertG < -potholeThreshG
-            val eventType = when {
-                isPothole -> RoadEventType.POTHOLE
-                excessVertG > potholeThreshG -> RoadEventType.SPEED_BREAKER
-                else -> RoadEventType.BUMP
+        // Start or continue multi-sample impact waveform capture
+        if (!capturingImpact && excessVertG >= bumpThreshG && isTransientImpulse &&
+            (sample.timestampNs - lastEventNs) > 1_500_000_000L
+        ) {
+            capturingImpact = true
+            impactStartNs = sample.timestampNs
+            impactPosPeak = if (vertG > 0f) excessVertG else 0f
+            impactNegPeak = if (vertG < 0f) excessVertG else 0f
+            impactSpeedMs = gnss.speedMs
+        } else if (capturingImpact) {
+            if (vertG > 0f && excessVertG > impactPosPeak) impactPosPeak = excessVertG
+            if (vertG < 0f && excessVertG > impactNegPeak) impactNegPeak = excessVertG
+
+            if ((sample.timestampNs - impactStartNs) >= IMPACT_CAPTURE_NS) {
+                capturingImpact = false
+                lastEventNs = sample.timestampNs
+                val durationMs = ((sample.timestampNs - impactStartNs) / 1_000_000L).toInt()
+                val peakMax = maxOf(impactPosPeak, impactNegPeak)
+                val eventType = classifyImpactWaveform(
+                    posPeakG = impactPosPeak,
+                    negPeakG = impactNegPeak,
+                    durationMs = durationMs,
+                    isTwoWheeler = isTwoWheeler
+                )
+                val (evLat, evLon, evConf) = interpolateEventPosition(impactStartNs, gnss.latitude, gnss.longitude, gnss.accuracyM)
+                val severity = (peakMax / 1.8f).coerceIn(0.15f, 1.0f)
+
+                val event = DetectedRoadEvent(
+                    timestampMs = System.currentTimeMillis(),
+                    lat = evLat,
+                    lon = evLon,
+                    speedMs = impactSpeedMs,
+                    eventType = eventType,
+                    severity = severity,
+                    confidence = evConf,
+                    peakVerticalG = peakMax,
+                    waveform = impactWaveform.toArray()
+                )
+                _events.tryEmit(event)
+
+                val cur = _summary.value
+                _summary.value = cur.copy(
+                    potholeCount = cur.potholeCount + if (eventType == RoadEventType.POTHOLE) 1 else 0,
+                    bumpCount = cur.bumpCount + if (eventType == RoadEventType.BUMP || eventType == RoadEventType.SPEED_BREAKER) 1 else 0,
+                    recentEvents = (cur.recentEvents + event).takeLast(50)
+                )
             }
-            val severity = (excessVertG / 1.8f).coerceIn(0.15f, 1.0f)
-            val confidence = if (calibration.isCalibrated && gnss.accuracyM < 12f) 0.80f else 0.55f
-
-            val event = DetectedRoadEvent(
-                timestampMs = nowMs,
-                lat = gnss.latitude,
-                lon = gnss.longitude,
-                speedMs = gnss.speedMs,
-                eventType = eventType,
-                severity = severity,
-                confidence = confidence,
-                peakVerticalG = excessVertG,
-                waveform = impactWaveform.toArray()
-            )
-            _events.tryEmit(event)
-
-            val cur = _summary.value
-            _summary.value = cur.copy(
-                potholeCount = cur.potholeCount + if (eventType == RoadEventType.POTHOLE) 1 else 0,
-                bumpCount = cur.bumpCount + if (eventType != RoadEventType.POTHOLE) 1 else 0,
-                recentEvents = (cur.recentEvents + event).takeLast(50)
-            )
         }
 
-        // Update surface classification once per full window (~1s)
-        if (rmsWindow.size >= rmsWindow.capacity) {
-            val arr = rmsWindow.toArray()
-            var sumSq = 0f
-            for (v in arr) sumSq += v * v
-            val rmsG = (sqrt(sumSq / arr.size) - effectiveBaselineG).coerceAtLeast(0f)
+        // Time-based 1.0s rolling-sum RMS window (independent of sensor sample rate)
+        if (windowStartNs == 0L) windowStartNs = sample.timestampNs
+        windowSumSq += (vertG * vertG).toDouble()
+        windowSampleCount++
+
+        if ((sample.timestampNs - windowStartNs) >= RMS_WINDOW_NS && windowSampleCount >= 10) {
+            val rawRmsG = sqrt(windowSumSq / windowSampleCount).toFloat()
+            val rmsG = (rawRmsG - effectiveBaselineG).coerceAtLeast(0f)
             currentRmsG = rmsG
+
+            windowStartNs = sample.timestampNs
+            windowSumSq = 0.0
+            windowSampleCount = 0
 
             val smoothLimit = if (isTwoWheeler) 0.14f else 0.10f
             val moderateLimit = if (isTwoWheeler) 0.34f else 0.25f
@@ -208,12 +263,55 @@ class RoadIntelligenceEngine(
             val windowComfort = (100.0 - rmsG * 135.0).coerceIn(15.0, 100.0)
             totalWindows++
             comfortSum += windowComfort
-            val avgComfort = (comfortSum / totalWindows).toInt().coerceIn(0, 100)
+
+            val hasEnoughCoverage = totalWindows >= MIN_WINDOWS_FOR_COMFORT
+            val avgComfort = if (hasEnoughCoverage) {
+                (comfortSum / totalWindows).toInt().coerceIn(0, 100)
+            } else null
 
             _summary.value = _summary.value.copy(
                 currentSurface = surface,
-                comfortScore = avgComfort
+                comfortScore = avgComfort,
+                comfortAvailability = if (hasEnoughCoverage) AvailabilityState.ESTIMATED else AvailabilityState.INSUFFICIENT_DATA,
+                validWindowCount = totalWindows
             )
         }
+    }
+
+    internal fun classifyImpactWaveform(
+        posPeakG: Float,
+        negPeakG: Float,
+        durationMs: Int,
+        isTwoWheeler: Boolean
+    ): RoadEventType {
+        val potholeThreshG = if (isTwoWheeler) 1.35f else 1.00f
+        val breakerThreshG = if (isTwoWheeler) 1.15f else 0.85f
+        return when {
+            negPeakG >= potholeThreshG && negPeakG > posPeakG * 1.15f -> RoadEventType.POTHOLE
+            posPeakG >= breakerThreshG && durationMs >= 160 -> RoadEventType.SPEED_BREAKER
+            posPeakG >= 0.6f || negPeakG >= 0.6f -> RoadEventType.BUMP
+            else -> RoadEventType.UNKNOWN_IMPACT
+        }
+    }
+
+    private fun interpolateEventPosition(
+        eventNanos: Long,
+        fallbackLat: Double,
+        fallbackLon: Double,
+        fallbackAccM: Float
+    ): Triple<Double, Double, Float> {
+        val snapshot = synchronized(gnssHistory) { gnssHistory.toList() }
+        val before = snapshot.lastOrNull { it.elapsedRealtimeNanos <= eventNanos }
+        val after = snapshot.firstOrNull { it.elapsedRealtimeNanos >= eventNanos }
+        if (before != null && after != null && after.elapsedRealtimeNanos > before.elapsedRealtimeNanos) {
+            val t = ((eventNanos - before.elapsedRealtimeNanos).toDouble() /
+                (after.elapsedRealtimeNanos - before.elapsedRealtimeNanos).toDouble()).coerceIn(0.0, 1.0)
+            val lat = before.latitude + (after.latitude - before.latitude) * t
+            val lon = before.longitude + (after.longitude - before.longitude) * t
+            val conf = if (before.horizontalAccuracyM < 12f && after.horizontalAccuracyM < 12f) 0.85f else 0.62f
+            return Triple(lat, lon, conf)
+        }
+        val conf = if (fallbackAccM < 12f) 0.72f else 0.45f
+        return Triple(fallbackLat, fallbackLon, conf)
     }
 }

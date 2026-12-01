@@ -4,6 +4,8 @@ import android.hardware.Sensor
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -41,6 +43,7 @@ import com.roadsense.app.core.model.CockpitMode
 import com.roadsense.app.core.model.MountType
 import com.roadsense.app.core.model.PowerHealthState
 import com.roadsense.app.core.model.PowerProfile
+import com.roadsense.app.core.model.RecordingConfig
 import com.roadsense.app.core.model.TelemetryCardType
 import com.roadsense.app.core.model.UnitSystem
 import com.roadsense.app.core.model.VehicleType
@@ -54,6 +57,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.Locale
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(
     container: RoadSenseContainer,
@@ -99,16 +103,23 @@ fun SettingsScreen(
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("MOUNTING CALIBRATION", style = MaterialTheme.typography.labelSmall, color = palette.accent)
                 Text(
-                    text = if (settings.calibration.isCalibrated) {
-                        "Calibrated (${settings.calibration.mountType.name}) • Idle vibration baseline: ${String.format(Locale.US, "%.2f", settings.calibration.idleVibrationRms)} m/s²"
-                    } else {
-                        "Not calibrated. Park on level ground (engine idling is fine; vibration outliers are filtered)."
+                    text = when {
+                        settings.calibration.mountType == MountType.POCKET ->
+                            "Pocket mode active — GNSS speed, altitude & route tracking enabled; mount-dependent dynamics disabled."
+                        settings.calibration.isCalibrated ->
+                            "Calibrated (${settings.calibration.mountType.name}) • Idle vibration baseline: ${String.format(Locale.US, "%.2f", settings.calibration.idleVibrationRms)} m/s²"
+                        else ->
+                            "Not calibrated. Park on level ground (engine idling is fine; vibration outliers are filtered)."
                     },
                     style = MaterialTheme.typography.bodyMedium,
                     color = palette.textSecondary
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-                    listOf(MountType.HANDLEBAR, MountType.DASHBOARD, MountType.PORTRAIT, MountType.POCKET).forEach { mt ->
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    MountType.entries.forEach { mt ->
                         FilterChip(
                             selected = selectedMount == mt,
                             onClick = { selectedMount = mt },
@@ -119,6 +130,18 @@ fun SettingsScreen(
                 Button(
                     enabled = !isCalibrating,
                     onClick = {
+                        if (selectedMount == MountType.POCKET) {
+                            scope.launch {
+                                container.settingsRepository.saveCalibration(
+                                    com.roadsense.app.core.model.MountingCalibration(
+                                        isCalibrated = false,
+                                        vehicleType = settings.vehicleType,
+                                        mountType = MountType.POCKET
+                                    )
+                                )
+                            }
+                            return@Button
+                        }
                         isCalibrating = true
                         scope.launch {
                             val accelSamples = mutableStateListOf<Vec3>()
@@ -158,7 +181,29 @@ fun SettingsScreen(
                     colors = ButtonDefaults.buttonColors(containerColor = palette.accent, contentColor = Color.Black),
                     shape = RoundedCornerShape(10.dp)
                 ) {
-                    Text(if (isCalibrating) "Capturing (2s)…" else "Calibrate Mount Now", fontWeight = FontWeight.Bold)
+                    Text(
+                        text = when {
+                            isCalibrating -> "Capturing (2s)…"
+                            selectedMount == MountType.POCKET -> "Enable Pocket Mode"
+                            else -> "Calibrate Mount Now"
+                        },
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+                if (settings.calibration.mountType == MountType.POCKET) {
+                    Text("POCKET RECORDING MODE", style = MaterialTheme.typography.labelSmall, color = palette.accent)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(
+                            selected = settings.recordingConfig == RecordingConfig.POCKET_BASIC,
+                            onClick = { scope.launch { container.settingsRepository.setRecordingConfig(RecordingConfig.POCKET_BASIC) } },
+                            label = { Text("Pocket Basic (GNSS Only)") }
+                        )
+                        FilterChip(
+                            selected = settings.recordingConfig == RecordingConfig.POCKET_ENHANCED,
+                            onClick = { scope.launch { container.settingsRepository.setRecordingConfig(RecordingConfig.POCKET_ENHANCED) } },
+                            label = { Text("Pocket Enhanced") }
+                        )
+                    }
                 }
             }
         }
@@ -207,7 +252,7 @@ fun SettingsScreen(
                     } else {
                         activeSensors.values.forEach { st ->
                             Text(
-                                text = "• ${st.sensorName}: ${String.format(Locale.US, "%.1f", st.actualHz)} Hz — ${st.consumers.joinToString()}",
+                                text = "• ${st.sensorName}: req ${st.requestedHz} Hz / actual ${String.format(Locale.US, "%.1f", st.actualHz)} Hz — ${st.consumers.joinToString()}",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = palette.textSecondary
                             )

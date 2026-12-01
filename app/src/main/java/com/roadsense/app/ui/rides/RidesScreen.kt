@@ -123,7 +123,7 @@ fun RidesScreen(
             // Monthly Summary Card
             val totalDistKm = rides.sumOf { it.distanceMeters } / 1000.0
             val totalDurMs = rides.sumOf { (it.endTimeMs - it.startTimeMs).coerceAtLeast(0L) }
-            val totalElevM = rides.sumOf { it.elevationGainM.toDouble() }.toInt()
+            val totalElevM = rides.sumOf { (it.elevationGainM ?: 0f).toDouble() }.toInt()
 
             RoadSenseCard(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -239,8 +239,10 @@ private fun RideDetailView(
     }
     val selectedPoint = points.getOrNull(timelineIndex.coerceIn(0, (points.size - 1).coerceAtLeast(0)))
     val speedProfile = remember(points) { points.map { it.speedMs * 3.6f }.toFloatArray() }
-    val altProfile = remember(points) { points.map { it.altitudeM.toFloat() }.toFloatArray() }
-    val leanProfile = remember(points) { points.map { it.leanAngleDeg }.toFloatArray() }
+    val altProfile = remember(points) {
+        points.mapNotNull { (it.filteredElevationM ?: it.mslAltitudeM ?: it.altitudeM)?.toFloat() }.toFloatArray()
+    }
+    val leanProfile = remember(points) { points.mapNotNull { it.leanAngleDeg }.toFloatArray() }
 
     Column(
         modifier = Modifier
@@ -272,6 +274,24 @@ private fun RideDetailView(
             }
         }
 
+        // Ride Configuration & Source Info Card (based on the ride's recorded metadata)
+        RoadSenseCard(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text("RECORDING CONFIGURATION", style = MaterialTheme.typography.labelSmall, color = palette.accent)
+                Text(
+                    text = "${ride.recordingConfig.replace('_', ' ')} • ${ride.mountType.replace('_', ' ')} • ${ride.vehicleType.replace('_', ' ')}",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = palette.textPrimary
+                )
+                Text(
+                    text = "Dynamics: ${ride.dynamicsAvailability.replace('_', ' ')} • Road Intel: ${ride.roadIntelAvailability.replace('_', ' ')} • Alt: ${ride.altitudeReferenceSystem.replace('_', ' ')}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = palette.textSecondary
+                )
+            }
+        }
+
+        Text("CORE RIDE STATISTICS", style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             TelemetryCard("Distance", String.format(Locale.US, "%.2f km", ride.distanceMeters / 1000.0), modifier = Modifier.weight(1f))
             TelemetryCard(
@@ -283,19 +303,58 @@ private fun RideDetailView(
         }
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             TelemetryCard("Moving Time", formatDuration(ride.movingDurationMs), modifier = Modifier.weight(1f))
-            TelemetryCard("Comfort Score", "${ride.comfortScore}/100", modifier = Modifier.weight(1f))
+            TelemetryCard(
+                label = "Ascent",
+                value = ride.elevationGainM?.let { String.format(Locale.US, "%.0f m", it) } ?: "—",
+                subtitle = if (ride.elevationGainM == null) "Unavailable" else null,
+                modifier = Modifier.weight(1f)
+            )
+        }
+
+        Text("VEHICLE DYNAMICS", style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            TelemetryCard(
+                label = "Max Left Lean",
+                value = ride.maxLeftLeanDeg?.let { String.format(Locale.US, "%.1f°", it) } ?: "—",
+                subtitle = if (ride.maxLeftLeanDeg == null) "Unavailable" else null,
+                modifier = Modifier.weight(1f)
+            )
+            TelemetryCard(
+                label = "Max Right Lean",
+                value = ride.maxRightLeanDeg?.let { String.format(Locale.US, "%.1f°", it) } ?: "—",
+                subtitle = if (ride.maxRightLeanDeg == null) "Unavailable" else null,
+                modifier = Modifier.weight(1f)
+            )
         }
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            TelemetryCard("Potholes / Bumps", "${ride.potholeCount} / ${ride.bumpCount}", modifier = Modifier.weight(1f))
-            TelemetryCard("Ascent", String.format(Locale.US, "%.0f m", ride.elevationGainM), modifier = Modifier.weight(1f))
+            TelemetryCard(
+                label = "Peak Braking",
+                value = ride.peakBrakingG?.let { String.format(Locale.US, "%.2f G", it) } ?: "—",
+                subtitle = if (ride.peakBrakingG == null) "Unavailable" else null,
+                modifier = Modifier.weight(1f)
+            )
+            TelemetryCard(
+                label = "Peak Accel",
+                value = ride.peakAccelG?.let { String.format(Locale.US, "%.2f G", it) } ?: "—",
+                subtitle = if (ride.peakAccelG == null) "Unavailable" else null,
+                modifier = Modifier.weight(1f)
+            )
         }
+
+        Text("ROAD INTELLIGENCE", style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            TelemetryCard("Max Left Lean", String.format(Locale.US, "%.1f°", ride.maxLeftLeanDeg), modifier = Modifier.weight(1f))
-            TelemetryCard("Max Right Lean", String.format(Locale.US, "%.1f°", ride.maxRightLeanDeg), modifier = Modifier.weight(1f))
-        }
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            TelemetryCard("Peak Braking", String.format(Locale.US, "%.2f G", ride.peakBrakingG), modifier = Modifier.weight(1f))
-            TelemetryCard("Peak Accel", String.format(Locale.US, "%.2f G", ride.peakAccelG), modifier = Modifier.weight(1f))
+            TelemetryCard(
+                label = "Comfort Score",
+                value = ride.comfortScore?.let { "$it/100" } ?: "—",
+                subtitle = if (ride.comfortScore == null) "Unavailable" else null,
+                modifier = Modifier.weight(1f)
+            )
+            TelemetryCard(
+                label = "Potholes / Bumps",
+                value = if (ride.potholeCount != null && ride.bumpCount != null) "${ride.potholeCount} / ${ride.bumpCount}" else "—",
+                subtitle = if (ride.potholeCount == null) "Unavailable" else null,
+                modifier = Modifier.weight(1f)
+            )
         }
 
         if (points.isNotEmpty() && selectedPoint != null) {
@@ -358,12 +417,14 @@ private fun RideDetailView(
                             color = palette.textPrimary
                         )
                         Text(
-                            text = String.format(Locale.US, "Alt %.0f m", selectedPoint.altitudeM),
+                            text = (selectedPoint.filteredElevationM ?: selectedPoint.mslAltitudeM ?: selectedPoint.altitudeM)?.let {
+                                String.format(Locale.US, "Alt %.0f m", it)
+                            } ?: "Alt —",
                             style = MaterialTheme.typography.bodyMedium,
                             color = palette.textSecondary
                         )
                         Text(
-                            text = String.format(Locale.US, "Lean %.1f°", selectedPoint.leanAngleDeg),
+                            text = selectedPoint.leanAngleDeg?.let { String.format(Locale.US, "Lean %.1f°", it) } ?: "Lean —",
                             style = MaterialTheme.typography.bodyMedium,
                             color = palette.textSecondary
                         )
@@ -392,33 +453,37 @@ private fun RideDetailView(
                     )
                 }
             }
-            RoadSenseCard(modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(14.dp)) {
-                    val minAlt = remember(altProfile) { altProfile.minOrNull() ?: 0f }
-                    val maxAlt = remember(altProfile, minAlt) { (altProfile.maxOrNull() ?: 100f).coerceAtLeast(minAlt + 5f) }
-                    Text("ELEVATION PROFILE (M)", style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)
-                    Spacer(modifier = Modifier.height(6.dp))
-                    LiveLineChart(
-                        values = altProfile,
-                        minY = minAlt,
-                        maxY = maxAlt,
-                        lineColor = palette.normal,
-                        showZeroLine = false,
-                        modifier = Modifier.fillMaxWidth().height(85.dp)
-                    )
+            if (altProfile.size >= 2) {
+                RoadSenseCard(modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.padding(14.dp)) {
+                        val minAlt = remember(altProfile) { altProfile.minOrNull() ?: 0f }
+                        val maxAlt = remember(altProfile, minAlt) { (altProfile.maxOrNull() ?: 100f).coerceAtLeast(minAlt + 5f) }
+                        Text("ELEVATION PROFILE (M)", style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)
+                        Spacer(modifier = Modifier.height(6.dp))
+                        LiveLineChart(
+                            values = altProfile,
+                            minY = minAlt,
+                            maxY = maxAlt,
+                            lineColor = palette.normal,
+                            showZeroLine = false,
+                            modifier = Modifier.fillMaxWidth().height(85.dp)
+                        )
+                    }
                 }
             }
-            RoadSenseCard(modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(14.dp)) {
-                    Text("LEAN ANGLE HISTORY (°)", style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)
-                    Spacer(modifier = Modifier.height(6.dp))
-                    LiveLineChart(
-                        values = leanProfile,
-                        minY = -55f,
-                        maxY = 55f,
-                        lineColor = palette.accent,
-                        modifier = Modifier.fillMaxWidth().height(85.dp)
-                    )
+            if (leanProfile.size >= 2) {
+                RoadSenseCard(modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.padding(14.dp)) {
+                        Text("LEAN ANGLE HISTORY (°)", style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)
+                        Spacer(modifier = Modifier.height(6.dp))
+                        LiveLineChart(
+                            values = leanProfile,
+                            minY = -55f,
+                            maxY = 55f,
+                            lineColor = palette.accent,
+                            modifier = Modifier.fillMaxWidth().height(85.dp)
+                        )
+                    }
                 }
             }
         }

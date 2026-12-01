@@ -7,7 +7,11 @@ plugins {
 
 android {
     namespace = "com.roadsense.app"
-    compileSdk = 37
+    compileSdk {
+        version = release(37) {
+            minorApiLevel = 1
+        }
+    }
 
     defaultConfig {
         applicationId = "com.roadsense.app"
@@ -40,6 +44,10 @@ android {
         buildConfig = true
     }
 
+    ksp {
+        arg("room.schemaLocation", "$projectDir/schemas")
+    }
+
     packaging {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
@@ -49,6 +57,8 @@ android {
 
 dependencies {
     implementation(libs.androidx.core.ktx)
+    // Optional for API 29-33 offline geoid fallback (requires online Maven sync from dl.google.com):
+    // implementation(libs.androidx.core.location.altitude)
     implementation(libs.androidx.activity.compose)
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.compose.ui)

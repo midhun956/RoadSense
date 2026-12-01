@@ -2,6 +2,7 @@ package com.roadsense.app
 
 import android.Manifest
 import android.content.Intent
+import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
@@ -14,21 +15,33 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Map
 import androidx.compose.material.icons.outlined.Science
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Speed
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.NavigationRailItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -42,9 +55,13 @@ import kotlinx.coroutines.launch
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.roadsense.app.core.model.CockpitMode
+import com.roadsense.app.core.model.MountType
+import com.roadsense.app.core.model.RecordingConfig
 import com.roadsense.app.core.model.RecordingState
+import com.roadsense.app.data.db.RideEntity
 import com.roadsense.app.data.prefs.UserSettings
 import com.roadsense.app.service.RideRecordingService
 import com.roadsense.app.ui.cockpit.CockpitScreen
@@ -72,6 +89,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             val settings by container.settingsRepository.settings.collectAsStateWithLifecycle(UserSettings())
             val gnss by container.gnssEngine.gnssState.collectAsStateWithLifecycle()
+            val basicGnss by container.gnssEngine.basicTelemetry.collectAsStateWithLifecycle()
             val dynamics by container.sensorFusionEngine.dynamics.collectAsStateWithLifecycle()
             val powerHealth by container.powerProfileManager.state.collectAsStateWithLifecycle()
             val rideStats by RideRecordingService.stats.collectAsStateWithLifecycle()
@@ -104,6 +122,17 @@ class MainActivity : ComponentActivity() {
                 mutableStateOf(settings.defaultCockpitMode)
             }
             val scope = rememberCoroutineScope()
+            var interruptedRide by remember { mutableStateOf<RideEntity?>(null) }
+
+            // Check for interrupted ride on startup (only if service is not currently active)
+            LaunchedEffect(Unit) {
+                if (rideStats.state == RecordingState.IDLE) {
+                    container.database.rideDao().markStaleActiveRidesInterrupted()
+                    interruptedRide = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                        container.database.rideDao().getInterruptedOrActiveRide()
+                    }
+                }
+            }
 
             // Back navigation: exit immersive first, else return to Cockpit before exiting app
             BackHandler(enabled = settings.immersiveMode || currentTab != RoadSenseTab.COCKPIT) {
@@ -153,12 +182,15 @@ class MainActivity : ComponentActivity() {
                 permissionLauncher.launch(perms)
             }
 
-            // Demand-based sensor activation: Cockpit Minimal only needs GNSS; Telemetry/Road/Hybrid use fusion (compass + dynamics)
-            DisposableEffect(currentTab, cockpitMode) {
+            // Demand-based sensor activation: Minimal & Pocket Basic use GNSS ONLY (0 motion sensors)
+            DisposableEffect(currentTab, cockpitMode, settings.calibration.mountType, settings.recordingConfig) {
                 val uiId = "UiCockpit"
                 container.gnssEngine.addConsumer(uiId)
+                val isFixedMount = settings.calibration.mountType != MountType.POCKET &&
+                    settings.recordingConfig == RecordingConfig.FIXED_MOUNT
                 val needsMotion = currentTab == RoadSenseTab.COCKPIT &&
-                    cockpitMode != CockpitMode.MINIMAL
+                    cockpitMode != CockpitMode.MINIMAL &&
+                    (isFixedMount || cockpitMode == CockpitMode.ROAD)
                 if (needsMotion) {
                     container.sensorFusionEngine.start(requireMotionSensors = true)
                 }
@@ -170,21 +202,18 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            // Forward telemetry ticks to Performance Lab when active
-            LaunchedEffect(dynamics.speedKmh, dynamics.longitudinalG) {
-                container.performanceLabEngine.onTelemetryTick(
-                    speedKmh = dynamics.speedKmh,
-                    longG = dynamics.longitudinalG,
-                    timestampMs = System.currentTimeMillis()
-                )
-            }
+            // PerformanceLabEngine now subscribes directly to GnssLocationEngine when armed/running
 
             RoadSenseTheme(themeMode = settings.themeMode) {
                 val palette = LocalRoadSensePalette.current
+                val isLandscape = androidx.compose.ui.platform.LocalConfiguration.current.orientation ==
+                    Configuration.ORIENTATION_LANDSCAPE
+                val showNav = !settings.immersiveMode || currentTab != RoadSenseTab.COCKPIT
+
                 Scaffold(
                     containerColor = palette.background,
                     bottomBar = {
-                        if (!settings.immersiveMode || currentTab != RoadSenseTab.COCKPIT) {
+                        if (showNav && !isLandscape) {
                             NavigationBar(containerColor = palette.surface) {
                                 RoadSenseTab.entries.forEach { tab ->
                                     val selected = tab == currentTab
@@ -211,13 +240,52 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 ) { innerPadding ->
-                    Box(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
+                    Row(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
+                        if (showNav && isLandscape) {
+                            NavigationRail(
+                                containerColor = palette.surface,
+                                modifier = Modifier.fillMaxHeight().width(72.dp)
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxHeight()
+                                        .verticalScroll(rememberScrollState()),
+                                    verticalArrangement = Arrangement.SpaceEvenly,
+                                    horizontalAlignment = androidx.compose.ui.Alignment.CenterHorizontally
+                                ) {
+                                    RoadSenseTab.entries.forEach { tab ->
+                                        val selected = tab == currentTab
+                                        NavigationRailItem(
+                                            selected = selected,
+                                            onClick = { currentTab = tab },
+                                            icon = {
+                                                Icon(
+                                                    imageVector = tab.icon,
+                                                    contentDescription = tab.label
+                                                )
+                                            },
+                                            label = { Text(tab.label, maxLines = 1) },
+                                            alwaysShowLabel = false,
+                                            colors = NavigationRailItemDefaults.colors(
+                                                selectedIconColor = palette.accent,
+                                                selectedTextColor = palette.accent,
+                                                indicatorColor = palette.accentDim,
+                                                unselectedIconColor = palette.textSecondary,
+                                                unselectedTextColor = palette.textSecondary
+                                            )
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
                         when (currentTab) {
                             RoadSenseTab.COCKPIT -> CockpitScreen(
                                 mode = cockpitMode,
                                 onModeChange = { cockpitMode = it },
                                 settings = settings,
                                 gnss = gnss,
+                                basicGnss = basicGnss,
                                 dynamics = liveDynamics,
                                 powerHealth = powerHealth,
                                 rideStats = rideStats,
@@ -281,7 +349,61 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
+
+                interruptedRide?.let { unfinished ->
+                    AlertDialog(
+                        onDismissRequest = { interruptedRide = null },
+                        title = { Text("Unfinished Ride Found") },
+                        text = {
+                            Text(
+                                "\"${unfinished.name}\" (${String.format(java.util.Locale.US, "%.2f km", unfinished.distanceMeters / 1000.0)}) was interrupted. Resume recording, finalize and save it, or discard?"
+                            )
+                        },
+                        confirmButton = {
+                            TextButton(
+                                onClick = {
+                                    interruptedRide = null
+                                    startForegroundService(
+                                        Intent(this@MainActivity, RideRecordingService::class.java)
+                                            .setAction(RideRecordingService.ACTION_RECOVER)
+                                            .putExtra(RideRecordingService.EXTRA_RIDE_ID, unfinished.id)
+                                    )
+                                }
+                            ) { Text("Resume") }
+                        },
+                        dismissButton = {
+                            Row {
+                                TextButton(
+                                    onClick = {
+                                        val rideToFinalize = unfinished
+                                        interruptedRide = null
+                                        scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                                            container.database.rideDao().updateRide(
+                                                rideToFinalize.copy(
+                                                    isActive = false,
+                                                    recoveryState = "FINALIZED",
+                                                    endTimeMs = rideToFinalize.lastCheckpointMs.takeIf { it > 0L }
+                                                        ?: System.currentTimeMillis()
+                                                )
+                                            )
+                                        }
+                                    }
+                                ) { Text("Finalize") }
+                                TextButton(
+                                    onClick = {
+                                        val rideToDelete = unfinished
+                                        interruptedRide = null
+                                        scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                                            container.database.rideDao().deleteRide(rideToDelete.id)
+                                        }
+                                    }
+                                ) { Text("Discard") }
+                            }
+                        }
+                    )
+                }
             }
         }
     }
+}
 }

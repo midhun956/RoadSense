@@ -27,12 +27,14 @@ import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.CompassCalibration
 import androidx.compose.material.icons.outlined.Explore
 import androidx.compose.material.icons.outlined.Memory
+import androidx.compose.material.icons.outlined.Save
 import androidx.compose.material.icons.outlined.Speed
 import androidx.compose.material.icons.outlined.Terrain
 import androidx.compose.material.icons.outlined.Timeline
 import androidx.compose.material.icons.outlined.Vibration
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -41,6 +43,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -77,9 +81,10 @@ enum class LabModule(val title: String, val desc: String, val icon: ImageVector)
     DYNAMICS("Vehicle Dynamics", "Horizon, lean, G-force & cornering", Icons.Outlined.Explore),
     VIBRATION("Vibration Lab", "Waveform, FFT spectrum & RMS", Icons.Outlined.Vibration),
     PERFORMANCE("Performance Lab", "0–40/60/100, 1/4 mi & braking", Icons.Outlined.Speed),
-    ALTIMETER("Gradient & Altimeter", "Elevation, gradient & vertical speed", Icons.Outlined.Terrain),
+    ALTIMETER("Precision Altimeter", "Elevation, geoid correction & road gradient", Icons.Outlined.Terrain),
     ORIENTATION("Orientation", "Compass, pitch/roll/yaw & gyro", Icons.Outlined.CompassCalibration),
-    HARDWARE("Hardware Inspector", "Sensors, FIFO, power & live rates", Icons.Outlined.Memory)
+    HARDWARE("Hardware Inspector", "Sensors, FIFO, power & live rates", Icons.Outlined.Memory),
+    RECORDER("Data Recorder", "Buffered raw sensor CSV export", Icons.Outlined.Save)
 }
 
 @Composable
@@ -110,8 +115,10 @@ fun LabScreen(
                 color = palette.textPrimary,
                 modifier = Modifier.padding(16.dp)
             )
+            val isLandscape = androidx.compose.ui.platform.LocalConfiguration.current.orientation ==
+                android.content.res.Configuration.ORIENTATION_LANDSCAPE
             LazyVerticalGrid(
-                columns = GridCells.Fixed(2),
+                columns = GridCells.Fixed(if (isLandscape) 3 else 2),
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -168,10 +175,11 @@ fun LabScreen(
                 when (activeModule!!) {
                     LabModule.DYNAMICS -> VehicleDynamicsView(container, vehicleType, dynamics)
                     LabModule.VIBRATION -> VibrationLabView(container)
-                    LabModule.PERFORMANCE -> PerformanceLabView(container, perfState, dynamics.roadGradientPct)
-                    LabModule.ALTIMETER -> AltimeterLabView(gnss, dynamics)
+                    LabModule.PERFORMANCE -> PerformanceLabView(container, perfState, dynamics.roadGradientPct ?: 0f)
+                    LabModule.ALTIMETER -> PrecisionAltimeterLabView(container, gnss, dynamics)
                     LabModule.ORIENTATION -> OrientationLabView(container, gnss, dynamics)
                     LabModule.HARDWARE -> HardwareInspectorView(container, activeSensors)
+                    LabModule.RECORDER -> DataRecorderView(container)
                 }
             }
         }
@@ -214,16 +222,17 @@ private fun VehicleDynamicsView(
                 ) {
                     Text("Artificial horizon", style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)
                     Spacer(modifier = Modifier.height(8.dp))
-                    ArtificialHorizonGauge(rollDeg = dynamics.rollDeg, pitchDeg = dynamics.pitchDeg)
+                    ArtificialHorizonGauge(rollDeg = dynamics.rollDeg ?: 0f, pitchDeg = dynamics.pitchDeg ?: 0f)
                     Spacer(modifier = Modifier.height(8.dp))
-                    val dir = if (dynamics.leanAngleDeg >= 0) "Right" else "Left"
+                    val leanVal = dynamics.leanAngleDeg
+                    val dir = if ((leanVal ?: 0f) >= 0f) "Right" else "Left"
                     Text(
-                        text = String.format(Locale.US, "%.1f°", abs(dynamics.leanAngleDeg)),
+                        text = leanVal?.let { String.format(Locale.US, "%.1f°", abs(it)) } ?: "—",
                         style = MaterialTheme.typography.headlineMedium,
                         color = palette.textPrimary
                     )
                     Text(
-                        text = if (vehicleType == VehicleType.TWO_WHEELER) "$dir lean (${dynamics.leanConfidence.name})" else "Body roll",
+                        text = if (leanVal == null) "Requires fixed mount" else if (vehicleType == VehicleType.TWO_WHEELER) "$dir lean (${dynamics.leanConfidence.name})" else "Body roll",
                         style = MaterialTheme.typography.labelSmall,
                         color = palette.textSecondary
                     )
@@ -237,17 +246,21 @@ private fun VehicleDynamicsView(
                     Text("G-force distribution", style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)
                     Spacer(modifier = Modifier.height(8.dp))
                     GForceMeter(
-                        lateralG = dynamics.lateralG,
-                        longitudinalG = dynamics.longitudinalG,
+                        lateralG = dynamics.lateralG ?: 0f,
+                        longitudinalG = dynamics.longitudinalG ?: 0f,
                         trail = trail
                     )
                     Spacer(modifier = Modifier.height(8.dp))
                     Text(
-                        text = String.format(Locale.US, "%.2f G", dynamics.combinedG),
+                        text = dynamics.combinedG?.let { String.format(Locale.US, "%.2f G", it) } ?: "—",
                         style = MaterialTheme.typography.headlineMedium,
                         color = palette.textPrimary
                     )
-                    Text("Combined force", style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)
+                    Text(
+                        text = if (dynamics.combinedG == null) "Requires fixed mount" else "Combined force",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = palette.textSecondary
+                    )
                 }
             }
         }
@@ -261,7 +274,7 @@ private fun VehicleDynamicsView(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text("Lean angle history", style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)
-                        VehicleLeanSilhouette(leanAngleDeg = dynamics.leanAngleDeg)
+                        VehicleLeanSilhouette(leanAngleDeg = dynamics.leanAngleDeg ?: 0f)
                     }
                     Spacer(modifier = Modifier.height(8.dp))
                     if (leanHistory.size < 2) {
@@ -283,14 +296,34 @@ private fun VehicleDynamicsView(
                 }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                TelemetryCard("Max left lean", String.format(Locale.US, "%.1f°", dynamics.maxLeftLeanDeg), modifier = Modifier.weight(1f))
-                TelemetryCard("Max right lean", String.format(Locale.US, "%.1f°", dynamics.maxRightLeanDeg), modifier = Modifier.weight(1f))
+                TelemetryCard(
+                    label = "Max left lean",
+                    value = dynamics.maxLeftLeanDeg?.let { String.format(Locale.US, "%.1f°", it) } ?: "—",
+                    subtitle = if (dynamics.maxLeftLeanDeg == null) "Unavailable" else null,
+                    modifier = Modifier.weight(1f)
+                )
+                TelemetryCard(
+                    label = "Max right lean",
+                    value = dynamics.maxRightLeanDeg?.let { String.format(Locale.US, "%.1f°", it) } ?: "—",
+                    subtitle = if (dynamics.maxRightLeanDeg == null) "Unavailable" else null,
+                    modifier = Modifier.weight(1f)
+                )
             }
         }
 
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            TelemetryCard("Peak braking", String.format(Locale.US, "%.2f G", dynamics.peakBrakingG), modifier = Modifier.weight(1f))
-            TelemetryCard("Yaw rate", String.format(Locale.US, "%.1f°/s", dynamics.yawRateDegPerSec), modifier = Modifier.weight(1f))
+            TelemetryCard(
+                label = "Peak braking",
+                value = dynamics.peakBrakingG?.let { String.format(Locale.US, "%.2f G", it) } ?: "—",
+                subtitle = if (dynamics.peakBrakingG == null) "Unavailable" else null,
+                modifier = Modifier.weight(1f)
+            )
+            TelemetryCard(
+                label = "Yaw rate",
+                value = dynamics.yawRateDegPerSec?.let { String.format(Locale.US, "%.1f°/s", it) } ?: "—",
+                subtitle = if (dynamics.yawRateDegPerSec == null) "Unavailable" else null,
+                modifier = Modifier.weight(1f)
+            )
         }
     }
 }
@@ -327,13 +360,17 @@ private fun VibrationLabView(container: RoadSenseContainer) {
 
     LaunchedEffect(Unit) {
         while (true) {
-            delay(150L)
+            delay(180L)
             val arr = buffer.toArray()
-            if (arr.size >= 32) {
-                waveform = arr
+            if (arr.size >= 64) {
                 val actualHz = container.sensorManager.activeSensorStatuses.value[Sensor.TYPE_ACCELEROMETER]?.actualHz
-                    ?.takeIf { it > 10f } ?: 100f
-                spectrum = FftProcessor.computeSpectrum(arr, actualHz)
+                if (actualHz != null && actualHz > 5f) {
+                    val computed = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                        FftProcessor.computeSpectrum(arr, actualHz)
+                    }
+                    waveform = arr
+                    spectrum = computed
+                }
             }
         }
     }
@@ -470,33 +507,6 @@ private fun PerformanceLabView(
 }
 
 @Composable
-private fun AltimeterLabView(gnss: GnssState, dynamics: VehicleDynamicsState) {
-    Column(
-        modifier = Modifier.fillMaxSize().padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
-    ) {
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            TelemetryCard(
-                label = "GNSS Altitude",
-                value = if (gnss.hasAltitude) String.format(Locale.US, "%.1f m", gnss.altitudeM) else "Unavailable",
-                modifier = Modifier.weight(1f)
-            )
-            TelemetryCard(
-                label = "Road Gradient",
-                value = String.format(Locale.US, "%+.1f%%", dynamics.roadGradientPct),
-                confidence = dynamics.gradientConfidence,
-                modifier = Modifier.weight(1f)
-            )
-        }
-        TelemetryCard(
-            label = "Note",
-            value = "GNSS-derived",
-            subtitle = "Barometer not required; gradient computed over >= 20m travel"
-        )
-    }
-}
-
-@Composable
 private fun OrientationLabView(
     container: RoadSenseContainer,
     gnss: GnssState,
@@ -511,16 +521,16 @@ private fun OrientationLabView(
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            TelemetryCard("Heading", cardinalHeading(dynamics.headingDeg), modifier = Modifier.weight(1f))
-            TelemetryCard("Yaw Rate", String.format(Locale.US, "%.1f°/s", dynamics.yawRateDegPerSec), modifier = Modifier.weight(1f))
+            TelemetryCard("Heading", dynamics.headingDeg?.let { cardinalHeading(it) } ?: "—", subtitle = dynamics.headingSource.name, modifier = Modifier.weight(1f))
+            TelemetryCard("Yaw Rate", dynamics.yawRateDegPerSec?.let { String.format(Locale.US, "%.1f°/s", it) } ?: "—", modifier = Modifier.weight(1f))
         }
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            TelemetryCard("Roll", String.format(Locale.US, "%.1f°", dynamics.rollDeg), modifier = Modifier.weight(1f))
-            TelemetryCard("Pitch", String.format(Locale.US, "%.1f°", dynamics.pitchDeg), modifier = Modifier.weight(1f))
+            TelemetryCard("Roll", dynamics.rollDeg?.let { String.format(Locale.US, "%.1f°", it) } ?: "—", modifier = Modifier.weight(1f))
+            TelemetryCard("Pitch", dynamics.pitchDeg?.let { String.format(Locale.US, "%.1f°", it) } ?: "—", modifier = Modifier.weight(1f))
         }
         TelemetryCard(
             label = "Heading Source",
-            value = if (gnss.speedMs > 1.5f && gnss.hasBearing) "GNSS Course" else "Inertial / Static"
+            value = dynamics.headingSource.name.replace('_', ' ')
         )
     }
 }
@@ -567,6 +577,224 @@ private fun HardwareInspectorView(
                         style = MaterialTheme.typography.labelSmall,
                         color = palette.textSecondary
                     )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DataRecorderView(container: RoadSenseContainer) {
+    val palette = LocalRoadSensePalette.current
+    val context = androidx.compose.ui.platform.LocalContext.current
+    var recAccel by remember { mutableStateOf(true) }
+    var recGyro by remember { mutableStateOf(true) }
+    var recRot by remember { mutableStateOf(false) }
+    var recMag by remember { mutableStateOf(false) }
+    var isRecording by remember { mutableStateOf(false) }
+    var sampleCount by remember { mutableIntStateOf(0) }
+    var fileBytes by remember { mutableLongStateOf(0L) }
+    var lastFile by remember { mutableStateOf<java.io.File?>(null) }
+
+    DisposableEffect(isRecording, recAccel, recGyro, recRot, recMag) {
+        val id = "RawDataRecorder"
+        if (isRecording) {
+            if (recAccel) {
+                container.sensorManager.subscribe(SensorSubscriptionRequest(id, "Data Recorder", Sensor.TYPE_ACCELEROMETER, 50, isLabSession = true))
+            }
+            if (recGyro && container.sensorManager.isSensorAvailable(Sensor.TYPE_GYROSCOPE)) {
+                container.sensorManager.subscribe(SensorSubscriptionRequest(id, "Data Recorder", Sensor.TYPE_GYROSCOPE, 50, isLabSession = true))
+            }
+            if (recRot && container.sensorManager.isSensorAvailable(Sensor.TYPE_ROTATION_VECTOR)) {
+                container.sensorManager.subscribe(SensorSubscriptionRequest(id, "Data Recorder", Sensor.TYPE_ROTATION_VECTOR, 25, isLabSession = true))
+            }
+            if (recMag && container.sensorManager.isSensorAvailable(Sensor.TYPE_MAGNETIC_FIELD)) {
+                container.sensorManager.subscribe(SensorSubscriptionRequest(id, "Data Recorder", Sensor.TYPE_MAGNETIC_FIELD, 25, isLabSession = true))
+            }
+        }
+        onDispose { container.sensorManager.unsubscribeAllForConsumer(id) }
+    }
+
+    LaunchedEffect(isRecording) {
+        if (isRecording) {
+            sampleCount = 0
+            val outFile = java.io.File(context.cacheDir, "roadsense_raw_${System.currentTimeMillis()}.csv")
+            lastFile = outFile
+            val writer = java.io.BufferedWriter(java.io.FileWriter(outFile))
+            writer.write("sensor_type,timestamp_ns,accuracy,x,y,z,w\n")
+            try {
+                container.sensorManager.samples.collect { s ->
+                    writer.write("${s.sensorType},${s.timestampNs},${s.accuracy},${s.x},${s.y},${s.z},${s.w}\n")
+                    sampleCount++
+                    if (sampleCount % 50 == 0) {
+                        writer.flush()
+                        fileBytes = outFile.length()
+                    }
+                }
+            } finally {
+                runCatching {
+                    writer.flush()
+                    writer.close()
+                    fileBytes = outFile.length()
+                }
+            }
+        }
+    }
+
+    Column(
+        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        RoadSenseCard(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(14.dp)) {
+                Text("SELECT SENSORS (ISOLATED RAW CSV)", style = MaterialTheme.typography.labelSmall, color = palette.accent)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(checked = recAccel, onCheckedChange = { if (!isRecording) recAccel = it })
+                    Text("Accelerometer (50 Hz)", color = palette.textPrimary)
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(checked = recGyro, onCheckedChange = { if (!isRecording) recGyro = it })
+                    Text("Gyroscope (50 Hz)", color = palette.textPrimary)
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(checked = recRot, onCheckedChange = { if (!isRecording) recRot = it })
+                    Text("Rotation Vector (25 Hz)", color = palette.textPrimary)
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(checked = recMag, onCheckedChange = { if (!isRecording) recMag = it })
+                    Text("Magnetometer (25 Hz)", color = palette.textPrimary)
+                }
+            }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            TelemetryCard("Samples", sampleCount.toString(), modifier = Modifier.weight(1f))
+            TelemetryCard("File Size", "${fileBytes / 1024} KB", modifier = Modifier.weight(1f))
+        }
+        Button(
+            onClick = { isRecording = !isRecording },
+            colors = ButtonDefaults.buttonColors(containerColor = palette.accent, contentColor = Color.Black),
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier.fillMaxWidth().height(50.dp)
+        ) {
+            Text(if (isRecording) "Stop & Save CSV" else "Start Raw Recording", fontWeight = FontWeight.Bold)
+        }
+        if (!isRecording && lastFile != null && sampleCount > 0) {
+            Button(
+                onClick = {
+                    val file = lastFile!!
+                    val uri = androidx.core.content.FileProvider.getUriForFile(context, "${context.packageName}.provider", file)
+                    val intent = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+                        type = "text/csv"
+                        putExtra(android.content.Intent.EXTRA_STREAM, uri)
+                        addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    runCatching { context.startActivity(android.content.Intent.createChooser(intent, "Share Raw Sensor CSV")) }
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = palette.surfaceElevated, contentColor = palette.textPrimary),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth().height(48.dp)
+            ) {
+                Text("Share Recorded CSV (${lastFile!!.name})")
+            }
+        }
+
+        // Synchronized Measurement Diagnostics (disabled by default)
+        SynchronizedDiagnosticsCard(container = container)
+    }
+}
+
+@Composable
+private fun SynchronizedDiagnosticsCard(container: RoadSenseContainer) {
+    val palette = LocalRoadSensePalette.current
+    val context = androidx.compose.ui.platform.LocalContext.current
+    var syncActive by remember { mutableStateOf(container.diagnosticRecorder.isEnabled) }
+    var syncCount by remember { mutableIntStateOf(container.diagnosticRecorder.size()) }
+    var lastSyncFile by remember { mutableStateOf<java.io.File?>(null) }
+
+    DisposableEffect(syncActive) {
+        if (syncActive) {
+            container.diagnosticRecorder.start()
+            container.gnssEngine.addConsumer("SyncDiagnostics")
+            container.sensorFusionEngine.start(requireMotionSensors = true)
+        }
+        onDispose {
+            if (syncActive) {
+                container.diagnosticRecorder.stop()
+                container.gnssEngine.removeConsumer("SyncDiagnostics")
+                container.sensorFusionEngine.stop()
+            }
+        }
+    }
+
+    LaunchedEffect(syncActive) {
+        while (syncActive) {
+            kotlinx.coroutines.delay(500L)
+            syncCount = container.diagnosticRecorder.size()
+        }
+    }
+
+    RoadSenseCard(modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("SYNCHRONIZED DIAGNOSTICS (OFF BY DEFAULT)", style = MaterialTheme.typography.labelSmall, color = palette.accent)
+            Text(
+                text = "Captures bounded synchronized GNSS, attitude, bias, impact, and altitude/geoid snapshots.",
+                style = MaterialTheme.typography.bodySmall,
+                color = palette.textSecondary
+            )
+            Text("Buffered snapshots: $syncCount", style = MaterialTheme.typography.labelSmall, color = palette.textPrimary)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = {
+                        if (syncActive) {
+                            container.diagnosticRecorder.stop()
+                            syncActive = false
+                            syncCount = container.diagnosticRecorder.size()
+                        } else {
+                            syncActive = true
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = palette.accent, contentColor = Color.Black),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text(if (syncActive) "Stop Sync" else "Start Sync")
+                }
+                Button(
+                    onClick = {
+                        val file = java.io.File(context.cacheDir, "roadsense_diag_${System.currentTimeMillis()}.csv")
+                        java.io.FileOutputStream(file).use { container.diagnosticRecorder.exportCsv(it) }
+                        lastSyncFile = file
+                        val uri = androidx.core.content.FileProvider.getUriForFile(context, "${context.packageName}.provider", file)
+                        val intent = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+                            type = "text/csv"
+                            putExtra(android.content.Intent.EXTRA_STREAM, uri)
+                            addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                        runCatching { context.startActivity(android.content.Intent.createChooser(intent, "Share Diagnostic CSV")) }
+                    },
+                    enabled = syncCount > 0 && !syncActive,
+                    colors = ButtonDefaults.buttonColors(containerColor = palette.surfaceElevated, contentColor = palette.textPrimary),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("Export CSV")
+                }
+                Button(
+                    onClick = {
+                        val file = java.io.File(context.cacheDir, "roadsense_diag_${System.currentTimeMillis()}.json")
+                        java.io.FileOutputStream(file).use { container.diagnosticRecorder.exportJson(it) }
+                        lastSyncFile = file
+                        val uri = androidx.core.content.FileProvider.getUriForFile(context, "${context.packageName}.provider", file)
+                        val intent = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+                            type = "application/json"
+                            putExtra(android.content.Intent.EXTRA_STREAM, uri)
+                            addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                        runCatching { context.startActivity(android.content.Intent.createChooser(intent, "Share Diagnostic JSON")) }
+                    },
+                    enabled = syncCount > 0 && !syncActive,
+                    colors = ButtonDefaults.buttonColors(containerColor = palette.surfaceElevated, contentColor = palette.textPrimary),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("Export JSON")
                 }
             }
         }
