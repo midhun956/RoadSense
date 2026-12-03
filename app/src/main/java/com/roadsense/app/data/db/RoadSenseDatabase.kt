@@ -23,7 +23,7 @@ interface RideDao {
     @Query("SELECT * FROM rides WHERE isActive = 0 ORDER BY startTimeMs DESC")
     fun observeCompletedRides(): Flow<List<RideEntity>>
 
-    @Query("SELECT * FROM rides WHERE isActive = 1 OR recoveryState = 'INTERRUPTED' ORDER BY startTimeMs DESC LIMIT 1")
+    @Query("SELECT * FROM rides WHERE isActive = 1 OR recoveryState IN ('INTERRUPTED', 'PAUSED') ORDER BY startTimeMs DESC LIMIT 1")
     suspend fun getInterruptedOrActiveRide(): RideEntity?
 
     @Query("SELECT * FROM rides WHERE id = :rideId")
@@ -38,7 +38,7 @@ interface RideDao {
     @Query("UPDATE rides SET notes = :notes, name = :name WHERE id = :rideId")
     suspend fun updateRideMetadata(rideId: Long, name: String, notes: String)
 
-    @Query("UPDATE rides SET isActive = 0, recoveryState = 'INTERRUPTED' WHERE isActive = 1 AND id != :excludeRideId")
+    @Query("UPDATE rides SET isActive = 0, recoveryState = CASE WHEN recoveryState = 'PAUSED' THEN 'PAUSED' ELSE 'INTERRUPTED' END WHERE isActive = 1 AND id != :excludeRideId")
     suspend fun markStaleActiveRidesInterrupted(excludeRideId: Long = -1L)
 }
 
@@ -54,14 +54,27 @@ interface TrackPointDao {
     fun observePointsForRide(rideId: Long): Flow<List<TrackPointEntity>>
 
     @Transaction
-    suspend fun flushPointsAndUpdateRide(points: List<TrackPointEntity>, ride: RideEntity, rideDao: RideDao) {
+    suspend fun flushPointsAndUpdateRide(
+        points: List<TrackPointEntity>,
+        ride: RideEntity,
+        rideDao: RideDao,
+        events: List<RoadEventEntity> = emptyList(),
+        eventDao: RoadEventDao? = null
+    ): Boolean {
+        val current = rideDao.getRide(ride.id) ?: return false
+        if (!current.isActive || current.endTimeMs > 0L || current.lastCheckpointMs >= ride.lastCheckpointMs) return false
         if (points.isNotEmpty()) insertBatch(points)
-        rideDao.updateRide(ride)
+        if (events.isNotEmpty()) requireNotNull(eventDao).insertEvents(events)
+        rideDao.updateRide(ride.copy(name = current.name, notes = current.notes))
+        return true
     }
 }
 
 @Dao
 interface RoadEventDao {
+    @Insert
+    suspend fun insertEvents(events: List<RoadEventEntity>)
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertEvent(event: RoadEventEntity): Long
 
@@ -84,6 +97,36 @@ interface FuelLogDao {
     suspend fun deleteFuelLog(id: Long)
 }
 
+@Dao
+interface BackupDao {
+    @Query("SELECT * FROM rides WHERE id > :afterId ORDER BY id LIMIT :limit")
+    suspend fun rides(afterId: Long, limit: Int): List<RideEntity>
+
+    @Query("SELECT * FROM track_points WHERE id > :afterId ORDER BY id LIMIT :limit")
+    suspend fun points(afterId: Long, limit: Int): List<TrackPointEntity>
+
+    @Query("SELECT * FROM road_events WHERE id > :afterId ORDER BY id LIMIT :limit")
+    suspend fun events(afterId: Long, limit: Int): List<RoadEventEntity>
+
+    @Query("SELECT * FROM fuel_logs WHERE id > :afterId ORDER BY id LIMIT :limit")
+    suspend fun fuelLogs(afterId: Long, limit: Int): List<FuelLogEntity>
+
+    @Query("DELETE FROM rides")
+    suspend fun clearRides()
+
+    @Query("DELETE FROM fuel_logs")
+    suspend fun clearFuelLogs()
+
+    @Insert
+    suspend fun insertRides(rows: List<RideEntity>)
+
+    @Insert
+    suspend fun insertPoints(rows: List<TrackPointEntity>)
+
+    @Insert
+    suspend fun insertFuelLogs(rows: List<FuelLogEntity>)
+}
+
 @Database(
     entities = [
         RideEntity::class,
@@ -91,10 +134,11 @@ interface FuelLogDao {
         RoadEventEntity::class,
         FuelLogEntity::class
     ],
-    version = 3,
+    version = 4,
     exportSchema = true
 )
 abstract class RoadSenseDatabase : RoomDatabase() {
+    abstract fun backupDao(): BackupDao
     abstract fun rideDao(): RideDao
     abstract fun trackPointDao(): TrackPointDao
     abstract fun roadEventDao(): RoadEventDao
@@ -175,6 +219,12 @@ abstract class RoadSenseDatabase : RoomDatabase() {
                     FROM rides
                     """.trimIndent()
                 )
+                // Copy the children before replacing their parent. DROP TABLE can cascade
+                // when the database connection already has foreign-key enforcement enabled.
+                db.execSQL("CREATE TEMP TABLE legacy_track_points AS SELECT * FROM track_points")
+                db.execSQL("CREATE TEMP TABLE legacy_road_events AS SELECT * FROM road_events")
+                db.execSQL("DROP TABLE track_points")
+                db.execSQL("DROP TABLE road_events")
                 db.execSQL("DROP TABLE rides")
                 db.execSQL("ALTER TABLE rides_new RENAME TO rides")
 
@@ -222,13 +272,44 @@ abstract class RoadSenseDatabase : RoomDatabase() {
                         bearingDeg, NULL, accuracyM,
                         leanAngleDeg, leanConfidence, accelLongG, accelLatG, accelVertG,
                         roadQuality, 'LEGACY', isDeadReckoned
-                    FROM track_points
+                    FROM legacy_track_points
                     """.trimIndent()
                 )
-                db.execSQL("DROP TABLE track_points")
+                db.execSQL("DROP TABLE legacy_track_points")
                 db.execSQL("ALTER TABLE track_points_new RENAME TO track_points")
                 db.execSQL("CREATE INDEX IF NOT EXISTS index_track_points_rideId ON track_points(rideId)")
                 db.execSQL("CREATE INDEX IF NOT EXISTS index_track_points_timestampMs ON track_points(timestampMs)")
+                db.execSQL(
+                    """
+                    CREATE TABLE road_events (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        rideId INTEGER NOT NULL,
+                        timestampMs INTEGER NOT NULL,
+                        lat REAL NOT NULL,
+                        lon REAL NOT NULL,
+                        speedMs REAL NOT NULL,
+                        eventType TEXT NOT NULL,
+                        severity REAL NOT NULL,
+                        confidence REAL NOT NULL,
+                        peakVerticalG REAL NOT NULL,
+                        waveformCsv TEXT NOT NULL,
+                        FOREIGN KEY(rideId) REFERENCES rides(id) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    INSERT INTO road_events (
+                        id, rideId, timestampMs, lat, lon, speedMs, eventType,
+                        severity, confidence, peakVerticalG, waveformCsv
+                    )
+                    SELECT id, rideId, timestampMs, lat, lon, speedMs, eventType,
+                        severity, confidence, peakVerticalG, waveformCsv
+                    FROM legacy_road_events
+                    """.trimIndent()
+                )
+                db.execSQL("DROP TABLE legacy_road_events")
+                db.execSQL("CREATE INDEX index_road_events_rideId ON road_events(rideId)")
             }
         }
 
@@ -255,6 +336,21 @@ abstract class RoadSenseDatabase : RoomDatabase() {
                 db.execSQL("ALTER TABLE track_points ADD COLUMN altitudeSource TEXT NOT NULL DEFAULT 'LEGACY_UNKNOWN'")
                 db.execSQL("ALTER TABLE track_points ADD COLUMN altitudeReferenceSystem TEXT NOT NULL DEFAULT 'LEGACY_UNKNOWN'")
                 db.execSQL("ALTER TABLE track_points ADD COLUMN roadGradientPct REAL")
+            }
+        }
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE rides ADD COLUMN comfortSum REAL")
+                db.execSQL("ALTER TABLE rides ADD COLUMN comfortWindowCount INTEGER")
+                db.execSQL("ALTER TABLE rides ADD COLUMN recordingCalibration TEXT")
+                db.execSQL("ALTER TABLE rides ADD COLUMN validMountedPoints INTEGER")
+                db.execSQL("ALTER TABLE rides ADD COLUMN unavailableMountedPoints INTEGER")
+                db.execSQL("ALTER TABLE track_points ADD COLUMN speedMeasured INTEGER")
+                db.execSQL("ALTER TABLE track_points ADD COLUMN bearingMeasured INTEGER")
+                db.execSQL("ALTER TABLE track_points ADD COLUMN idealizedGnssLeanDeg REAL")
+                db.execSQL("ALTER TABLE track_points ADD COLUMN mountedDynamicsAvailable INTEGER")
+                db.execSQL("ALTER TABLE track_points ADD COLUMN accelerationSource TEXT")
+                db.execSQL("UPDATE track_points SET idealizedGnssLeanDeg = leanAngleDeg, leanAngleDeg = NULL WHERE leanConfidence = 'IDEALIZED_GNSS'")
             }
         }
     }

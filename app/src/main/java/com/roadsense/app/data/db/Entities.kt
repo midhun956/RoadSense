@@ -4,8 +4,10 @@ import androidx.room.Entity
 import androidx.room.ForeignKey
 import androidx.room.Index
 import androidx.room.PrimaryKey
+import kotlinx.serialization.Serializable
 
 @Entity(tableName = "rides")
+@Serializable
 data class RideEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0L,
     val name: String,
@@ -40,6 +42,11 @@ data class RideEntity(
     val geoidSeparationM: Double? = null,
     val appliedGeoidCorrectionM: Double? = null,
     val comfortScore: Int? = null,
+    val comfortSum: Double? = null,
+    val comfortWindowCount: Int? = null,
+    val recordingCalibration: String? = null,
+    val validMountedPoints: Int? = null,
+    val unavailableMountedPoints: Int? = null,
     val potholeCount: Int? = null,
     val bumpCount: Int? = null,
     val roughDistanceM: Double? = null,
@@ -61,6 +68,7 @@ data class RideEntity(
     ],
     indices = [Index("rideId"), Index("timestampMs")]
 )
+@Serializable
 data class TrackPointEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0L,
     val rideId: Long,
@@ -82,8 +90,13 @@ data class TrackPointEntity(
     val roadGradientPct: Float? = null,
     val speedMs: Float,
     val speedAccuracyMps: Float? = null,
+    val speedMeasured: Boolean? = null,
     val bearingDeg: Float,
     val bearingAccuracyDeg: Float? = null,
+    val bearingMeasured: Boolean? = null,
+    val idealizedGnssLeanDeg: Float? = null,
+    val mountedDynamicsAvailable: Boolean? = null,
+    val accelerationSource: String? = null,
     val accuracyM: Float,
     val leanAngleDeg: Float? = null,
     val leanConfidence: String = "UNAVAILABLE",
@@ -107,6 +120,7 @@ data class TrackPointEntity(
     ],
     indices = [Index("rideId")]
 )
+@Serializable
 data class RoadEventEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0L,
     val rideId: Long,
@@ -122,6 +136,7 @@ data class RoadEventEntity(
 )
 
 @Entity(tableName = "fuel_logs")
+@Serializable
 data class FuelLogEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0L,
     val rideId: Long? = null,

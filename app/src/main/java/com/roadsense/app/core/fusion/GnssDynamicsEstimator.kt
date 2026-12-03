@@ -9,8 +9,8 @@ import kotlin.math.sqrt
 
 data class GnssDerivedDynamics(
     val longitudinalG: Float,
-    val lateralG: Float,
-    val combinedG: Float,
+    val lateralG: Float?,
+    val combinedG: Float?,
     val turnRadiusM: Float?,
     val idealizedCornerLeanDeg: Float?,
     val windowSampleCount: Int = 2
@@ -45,17 +45,22 @@ class GnssDynamicsEstimator {
     }
 
     fun update(sample: GnssLocationSample, isTwoWheeler: Boolean): GnssDerivedDynamics? {
-        if (!sample.hasSpeed) return null
-        if (sample.horizontalAccuracyM > MAX_ACCURACY_M) return null
+        if (!sample.hasSpeed || !sample.speedMs.isFinite() ||
+            sample.horizontalAccuracyM !in 0f..MAX_ACCURACY_M || (sample.speedAccuracyMps ?: 0.8f) !in 0f..2f
+        ) {
+            reset()
+            return null
+        }
 
         val prev = window.lastOrNull()
         if (prev != null && sample.elapsedRealtimeNanos <= prev.elapsedRealtimeNanos) {
             return null
         }
 
+        if (prev != null && sample.elapsedRealtimeNanos - prev.elapsedRealtimeNanos > WINDOW_NS) reset()
         window.addLast(sample)
         while (window.size > MAX_SAMPLES) window.removeFirst()
-        while (window.size > 2 && (sample.elapsedRealtimeNanos - window.first().elapsedRealtimeNanos) > WINDOW_NS) {
+        while (window.size > 1 && (sample.elapsedRealtimeNanos - window.first().elapsedRealtimeNanos) > WINDOW_NS) {
             window.removeFirst()
         }
 
@@ -95,12 +100,12 @@ class GnssDynamicsEstimator {
         val longG = (aLongMs2 / GRAVITY).coerceIn(-1.5f, 1.5f)
 
         // Course-rate lateral acceleration over the most recent valid pair with bearing
-        var latG = 0f
+        var latG: Float? = null
         var radiusM: Float? = null
         var idealizedLeanDeg: Float? = null
 
         val recent = window.last()
-        val older = window.dropLast(1).lastOrNull { it.hasBearing }
+        val older = window.dropLast(1).lastOrNull { it.hasBearing && it.bearingDeg.isFinite() && (it.bearingAccuracyDeg ?: 15f) in 0f..35f }
         if (older != null && recent.hasBearing) {
             val dtCourse = (recent.elapsedRealtimeNanos - older.elapsedRealtimeNanos) / 1_000_000_000f
             val avgSpeedMs = (recent.speedMs + older.speedMs) * 0.5f
@@ -123,7 +128,7 @@ class GnssDynamicsEstimator {
         return GnssDerivedDynamics(
             longitudinalG = longG,
             lateralG = latG,
-            combinedG = sqrt(longG * longG + latG * latG),
+            combinedG = latG?.let { sqrt(longG * longG + it * it) },
             turnRadiusM = radiusM,
             idealizedCornerLeanDeg = idealizedLeanDeg,
             windowSampleCount = window.size

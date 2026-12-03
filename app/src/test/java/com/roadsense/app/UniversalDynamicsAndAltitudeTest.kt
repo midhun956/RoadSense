@@ -157,7 +157,7 @@ class UniversalDynamicsAndAltitudeTest {
                 isValidSample = true
             )
         }
-        assertTrue("Isolated impact must not create false 0.95G peak", tracker.sustainedPeakBrakingG < 0.20f)
+        assertTrue("Isolated impact must not create false 0.95G peak", (tracker.sustainedPeakBrakingG ?: 0f) < 0.20f)
 
         // 1.0 s genuine sustained braking at -0.45 G
         repeat(50) {
@@ -170,7 +170,7 @@ class UniversalDynamicsAndAltitudeTest {
                 isValidSample = true
             )
         }
-        assertEquals(0.45f, tracker.sustainedPeakBrakingG, 0.08f)
+        assertEquals(0.45f, tracker.sustainedPeakBrakingG!!, 0.08f)
     }
 
     @Test
@@ -178,11 +178,11 @@ class UniversalDynamicsAndAltitudeTest {
         val tracker = SustainedDynamicsTracker()
         var ts = 1_000_000_000L
         // Steady upright with 1-sample 45-deg spike
-        repeat(20) { i ->
+        repeat(25) { i ->
             ts += 20_000_000L
             tracker.updateLean(ts, if (i == 10) 45f else 0.5f, isValid = true)
         }
-        assertTrue(tracker.maxRightLeanDeg < 12f)
+        assertTrue(tracker.maxRightLeanDeg!! < 12f)
     }
 
     @Test
@@ -246,33 +246,63 @@ class UniversalDynamicsAndAltitudeTest {
     }
 
     @Test
-    fun diagnosticRecorder_exportsCsvAndJsonBounded() {
-        val rec = DiagnosticRecorder(maxCapacity = 3)
-        rec.start()
-        repeat(5) { i ->
-            rec.record(
-                DiagnosticSnapshot(
-                    elapsedRealtimeNs = 1_000_000_000L + i * 20_000_000L,
-                    wallTimeMs = 1000L + i,
-                    rawEllipsoidalAltM = -64.0,
-                    rawMslAltM = 31.5,
-                    geoidSeparationM = -95.5,
-                    appliedGeoidCorrectionM = 95.5,
-                    gnssValid = true
-                )
-            )
+    fun diagnosticRecorder_exportsFiveMinutesAt50Hz() {
+        val directory = java.nio.file.Files.createTempDirectory("roadsense-test").toFile()
+        try {
+            val recorder = DiagnosticRecorder(directory)
+            recorder.start()
+            repeat(15_000) { index ->
+                // Pace the producer relative to the asynchronous writer without waiting five minutes.
+                if (index % 1000 == 0) {
+                    val deadline = System.nanoTime() + 5_000_000_000
+                    while (recorder.size() < index && System.nanoTime() < deadline) Thread.sleep(1)
+                    assertEquals(index, recorder.size())
+                }
+                recorder.record(DiagnosticSnapshot(
+                    elapsedRealtimeNs = 1_000_000_000L + index * 20_000_000L,
+                    wallTimeMs = 1000L + index * 20,
+                    geoidSeparationM = -95.5
+                ))
+            }
+            recorder.stop()
+            val csv = ByteArrayOutputStream().also(recorder::exportCsv).toString()
+            assertEquals(15_001, csv.lineSequence().count { it.isNotBlank() })
+            val json = ByteArrayOutputStream().also(recorder::exportJson).toString()
+            val rows = kotlinx.serialization.json.Json.decodeFromString<List<DiagnosticSnapshot>>(json)
+            assertEquals(15_000, rows.size)
+            assertEquals(0, rows.last().droppedSnapshots)
+            assertEquals(300_980_000_000L, rows.last().elapsedRealtimeNs)
+        } finally {
+            directory.deleteRecursively()
         }
-        rec.stop()
-        assertEquals(3, rec.size())
-
-        val csvOut = ByteArrayOutputStream()
-        rec.exportCsv(csvOut)
-        val csv = csvOut.toString()
-        assertTrue(csv.contains("raw_ellipsoidal_alt_m"))
-        assertTrue(csv.contains("-95.5"))
-
-        val jsonOut = ByteArrayOutputStream()
-        rec.exportJson(jsonOut)
-        assertTrue(jsonOut.toString().contains("\"geoidSeparationM\": -95.5"))
     }
+
+    @Test
+    fun eightSamplesCannotQualifyForSustainedPeak() {
+        val tracker = SustainedDynamicsTracker()
+        repeat(8) { index ->
+            tracker.updateAccel(1_000_000_000L + index * 20_000_000L, 0.4f, 0f, 0f, true)
+        }
+        assertEquals(null, tracker.sustainedPeakAccelG)
+        repeat(31) { index ->
+            tracker.updateAccel(1_160_000_000L + index * 20_000_000L, 0.4f, 0f, 0f, true)
+        }
+        assertEquals(0.4f, tracker.sustainedPeakAccelG!!, 0.001f)
+    }
+
+    @Test
+    fun changingAltitudeReferenceStartsNewGradientAndGainBaseline() {
+        val estimator = ElevationAndGradientEstimator()
+        repeat(12) { index ->
+            val reference = if (index < 6) AltitudeReferenceSystem.MSL_ORTHOMETRIC else AltitudeReferenceSystem.WGS84_ELLIPSOID
+            val estimate = estimator.onGnssSample(
+                if (index < 6) 100.0 else 145.0, 2f, 3f, 10f, 10.0,
+                1_000_000_000L * (index + 1), reference
+            )
+            assertEquals(0f, estimate.elevationGainM, 0f)
+            assertEquals(0f, estimate.elevationLossM, 0f)
+            assertEquals(0f, estimate.roadGradientPct ?: 0f, 0.01f)
+        }
+    }
+
 }

@@ -43,7 +43,7 @@ import kotlin.math.sin
  */
 @Composable
 fun SpeedometerGauge(
-    speedValue: Float,
+    speedValue: Float?,
     maxSpeed: Float,
     unitLabel: String,
     accuracyText: String,
@@ -58,7 +58,7 @@ fun SpeedometerGauge(
     )
 
     val animatedSpeed by androidx.compose.animation.core.animateFloatAsState(
-        targetValue = speedValue,
+        targetValue = speedValue ?: 0f,
         animationSpec = androidx.compose.animation.core.tween(durationMillis = 250),
         label = "speedGaugeAnim"
     )
@@ -161,7 +161,7 @@ fun SpeedometerGauge(
                 verticalArrangement = Arrangement.Center
             ) {
                 Text(
-                    text = speedValue.toInt().toString(),
+                    text = speedValue?.toInt()?.toString() ?: "—",
                     style = MaterialTheme.typography.displayLarge.copy(
                         fontSize = speedFontSp,
                         lineHeight = speedFontSp,

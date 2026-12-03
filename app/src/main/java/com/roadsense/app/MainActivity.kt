@@ -42,6 +42,7 @@ import androidx.compose.material3.NavigationRailItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -88,12 +89,8 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val settings by container.settingsRepository.settings.collectAsStateWithLifecycle(UserSettings())
-            val gnss by container.gnssEngine.gnssState.collectAsStateWithLifecycle()
-            val basicGnss by container.gnssEngine.basicTelemetry.collectAsStateWithLifecycle()
-            val dynamics by container.sensorFusionEngine.dynamics.collectAsStateWithLifecycle()
             val powerHealth by container.powerProfileManager.state.collectAsStateWithLifecycle()
             val rideStats by RideRecordingService.stats.collectAsStateWithLifecycle()
-            val roadSummary by container.roadIntelligenceEngine.summary.collectAsStateWithLifecycle()
             val perfState by container.performanceLabEngine.state.collectAsStateWithLifecycle()
             val activeSensors by container.sensorManager.activeSensorStatuses.collectAsStateWithLifecycle()
             val rides by container.database.rideDao().observeCompletedRides().collectAsStateWithLifecycle(emptyList())
@@ -113,10 +110,6 @@ class MainActivity : ComponentActivity() {
                     Triple(pt.lat, pt.lon, surface)
                 }
             }
-            val liveDynamics = remember(dynamics, roadSummary.currentSurface) {
-                dynamics.copy(roadSurface = roadSummary.currentSurface)
-            }
-
             var currentTab by rememberSaveable { mutableStateOf(RoadSenseTab.COCKPIT) }
             var cockpitMode by rememberSaveable(settings.defaultCockpitMode) {
                 mutableStateOf(settings.defaultCockpitMode)
@@ -127,7 +120,6 @@ class MainActivity : ComponentActivity() {
             // Check for interrupted ride on startup (only if service is not currently active)
             LaunchedEffect(Unit) {
                 if (rideStats.state == RecordingState.IDLE) {
-                    container.database.rideDao().markStaleActiveRidesInterrupted()
                     interruptedRide = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                         container.database.rideDao().getInterruptedOrActiveRide()
                     }
@@ -165,10 +157,11 @@ class MainActivity : ComponentActivity() {
             }
 
             // Request location & notification permissions
+            var permissionResult by remember { mutableStateOf(0) }
             val permissionLauncher = rememberLauncherForActivityResult(
                 ActivityResultContracts.RequestMultiplePermissions()
             ) {
-                container.gnssEngine.addConsumer("MainActivity")
+                permissionResult++
             }
 
             LaunchedEffect(Unit) {
@@ -183,28 +176,31 @@ class MainActivity : ComponentActivity() {
             }
 
             // Demand-based sensor activation: Minimal & Pocket Basic use GNSS ONLY (0 motion sensors)
-            DisposableEffect(currentTab, cockpitMode, settings.calibration.mountType, settings.recordingConfig) {
+            val lifecycleState by androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle.currentStateFlow.collectAsState()
+            val foreground = lifecycleState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)
+            DisposableEffect(currentTab, cockpitMode, settings.calibration.mountType, settings.recordingConfig, foreground, permissionResult) {
                 val uiId = "UiCockpit"
-                container.gnssEngine.addConsumer(uiId)
+                val needsLocation = foreground && currentTab in setOf(RoadSenseTab.COCKPIT, RoadSenseTab.ROAD)
+                if (needsLocation) container.gnssEngine.addConsumer(uiId)
                 val isFixedMount = settings.calibration.mountType != MountType.POCKET &&
                     settings.recordingConfig == RecordingConfig.FIXED_MOUNT
-                val needsMotion = currentTab == RoadSenseTab.COCKPIT &&
+                val needsMotion = foreground && currentTab == RoadSenseTab.COCKPIT &&
                     cockpitMode != CockpitMode.MINIMAL &&
                     (isFixedMount || cockpitMode == CockpitMode.ROAD)
                 if (needsMotion) {
-                    container.sensorFusionEngine.start(requireMotionSensors = true)
+                    container.sensorFusionEngine.start(uiId)
                 }
                 onDispose {
-                    container.gnssEngine.removeConsumer(uiId)
+                    if (needsLocation) container.gnssEngine.removeConsumer(uiId)
                     if (needsMotion) {
-                        container.sensorFusionEngine.stop()
+                        container.sensorFusionEngine.stop(uiId)
                     }
                 }
             }
 
             // PerformanceLabEngine now subscribes directly to GnssLocationEngine when armed/running
 
-            RoadSenseTheme(themeMode = settings.themeMode) {
+            RoadSenseTheme {
                 val palette = LocalRoadSensePalette.current
                 val isLandscape = androidx.compose.ui.platform.LocalConfiguration.current.orientation ==
                     Configuration.ORIENTATION_LANDSCAPE
@@ -280,61 +276,78 @@ class MainActivity : ComponentActivity() {
                         }
                         Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
                         when (currentTab) {
-                            RoadSenseTab.COCKPIT -> CockpitScreen(
-                                mode = cockpitMode,
-                                onModeChange = { cockpitMode = it },
-                                settings = settings,
-                                gnss = gnss,
-                                basicGnss = basicGnss,
-                                dynamics = liveDynamics,
-                                powerHealth = powerHealth,
-                                rideStats = rideStats,
-                                routePoints = liveRoutePoints,
-                                allow3dMap = container.powerProfileManager.allow3dMap(),
-                                maxMapFps = container.powerProfileManager.maxMapFps(),
-                                onStartRide = {
-                                    startForegroundService(
-                                        Intent(this@MainActivity, RideRecordingService::class.java)
-                                            .setAction(RideRecordingService.ACTION_START)
-                                    )
-                                },
-                                onPauseResumeRide = {
-                                    val action = if (rideStats.state == RecordingState.RECORDING) {
-                                        RideRecordingService.ACTION_PAUSE
-                                    } else {
-                                        RideRecordingService.ACTION_RESUME
-                                    }
-                                    startService(Intent(this@MainActivity, RideRecordingService::class.java).setAction(action))
-                                },
-                                onStopRide = {
-                                    startService(
-                                        Intent(this@MainActivity, RideRecordingService::class.java)
-                                            .setAction(RideRecordingService.ACTION_STOP)
-                                    )
-                                },
-                                onToggleImmersive = {
-                                    scope.launch {
-                                        container.settingsRepository.setImmersiveMode(!settings.immersiveMode)
-                                    }
-                                },
-                                onOpenPowerScreen = { currentTab = RoadSenseTab.SETTINGS }
-                            )
-                            RoadSenseTab.ROAD -> RoadScreen(
-                                gnss = gnss,
-                                dynamics = liveDynamics,
-                                roadSummary = roadSummary,
-                                routePoints = liveRoutePoints,
-                                allow3dMap = container.powerProfileManager.allow3dMap(),
-                                maxMapFps = container.powerProfileManager.maxMapFps()
-                            )
-                            RoadSenseTab.LAB -> LabScreen(
-                                container = container,
-                                vehicleType = settings.vehicleType,
-                                gnss = gnss,
-                                dynamics = dynamics,
-                                perfState = perfState,
-                                activeSensors = activeSensors
-                            )
+                            RoadSenseTab.COCKPIT -> {
+                                val gnss by container.gnssEngine.gnssState.collectAsStateWithLifecycle()
+                                val basicGnss by container.gnssEngine.basicTelemetry.collectAsStateWithLifecycle()
+                                val dynamics by container.sensorFusionEngine.dynamics.collectAsStateWithLifecycle()
+                                val roadSummary by container.roadIntelligenceEngine.summary.collectAsStateWithLifecycle()
+                                val liveDynamics = dynamics.copy(roadSurface = roadSummary.currentSurface)
+                                CockpitScreen(
+                                    mode = cockpitMode,
+                                    onModeChange = { cockpitMode = it },
+                                    settings = settings,
+                                    gnss = gnss,
+                                    basicGnss = basicGnss,
+                                    dynamics = liveDynamics,
+                                    powerHealth = powerHealth,
+                                    rideStats = rideStats,
+                                    routePoints = liveRoutePoints,
+                                    allow3dMap = container.powerProfileManager.allow3dMap(),
+                                    maxMapFps = container.powerProfileManager.maxMapFps(),
+                                    onStartRide = {
+                                        startForegroundService(
+                                            Intent(this@MainActivity, RideRecordingService::class.java)
+                                                .setAction(RideRecordingService.ACTION_START)
+                                        )
+                                    },
+                                    onPauseResumeRide = {
+                                        val action = if (rideStats.state == RecordingState.RECORDING) {
+                                            RideRecordingService.ACTION_PAUSE
+                                        } else {
+                                            RideRecordingService.ACTION_RESUME
+                                        }
+                                        startService(Intent(this@MainActivity, RideRecordingService::class.java).setAction(action))
+                                    },
+                                    onStopRide = {
+                                        startService(
+                                            Intent(this@MainActivity, RideRecordingService::class.java)
+                                                .setAction(RideRecordingService.ACTION_STOP)
+                                        )
+                                    },
+                                    onToggleImmersive = {
+                                        scope.launch {
+                                            container.settingsRepository.setImmersiveMode(!settings.immersiveMode)
+                                        }
+                                    },
+                                    onOpenPowerScreen = { currentTab = RoadSenseTab.SETTINGS }
+                                )
+                            }
+                            RoadSenseTab.ROAD -> {
+                                val gnss by container.gnssEngine.gnssState.collectAsStateWithLifecycle()
+                                val dynamics by container.sensorFusionEngine.dynamics.collectAsStateWithLifecycle()
+                                val roadSummary by container.roadIntelligenceEngine.summary.collectAsStateWithLifecycle()
+                                val liveDynamics = dynamics.copy(roadSurface = roadSummary.currentSurface)
+                                RoadScreen(
+                                    gnss = gnss,
+                                    dynamics = liveDynamics,
+                                    roadSummary = roadSummary,
+                                    routePoints = liveRoutePoints,
+                                    allow3dMap = container.powerProfileManager.allow3dMap(),
+                                    maxMapFps = container.powerProfileManager.maxMapFps()
+                                )
+                            }
+                            RoadSenseTab.LAB -> {
+                                val gnss by container.gnssEngine.gnssState.collectAsStateWithLifecycle()
+                                val dynamics by container.sensorFusionEngine.dynamics.collectAsStateWithLifecycle()
+                                LabScreen(
+                                    container = container,
+                                    vehicleType = settings.vehicleType,
+                                    gnss = gnss,
+                                    dynamics = dynamics,
+                                    perfState = perfState,
+                                    activeSensors = activeSensors
+                                )
+                            }
                             RoadSenseTab.RIDES -> RidesScreen(
                                 container = container,
                                 rides = rides,

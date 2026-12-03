@@ -5,6 +5,7 @@ import android.location.Location
 import android.location.altitude.AltitudeConverter
 import android.os.Build
 import androidx.core.location.LocationCompat
+import androidx.core.location.altitude.AltitudeConverterCompat
 import com.roadsense.app.core.model.AltitudeConversionStatus
 import com.roadsense.app.core.model.AltitudeMeasurement
 import com.roadsense.app.core.model.AltitudeReferenceSystem
@@ -40,17 +41,11 @@ class AltitudeEstimator(private val context: Context) {
         } else null
     }
 
-    @Volatile
-    private var cachedLat: Double = Double.NaN
-
-    @Volatile
-    private var cachedLon: Double = Double.NaN
-
-    @Volatile
-    private var cachedSeparationM: Double = Double.NaN
-
-    @Volatile
-    private var cachedMslAccuracyDeltaM: Float? = null
+    // Only the geographic correction and model uncertainty are cached.
+    private data class Correction(val lat: Double, val lon: Double, val separation: Double, val sigma: Float?)
+    private var cachedCorrection: Correction? = null
+    private val modelLabel: String
+        get() = if (Build.VERSION.SDK_INT >= 34) "Android platform geoid" else "AndroidX bundled geoid"
 
     suspend fun estimateFromLocation(location: Location): AltitudeMeasurement {
         if (!location.hasAltitude() || !location.altitude.isFinite()) {
@@ -91,109 +86,58 @@ class AltitudeEstimator(private val context: Context) {
                     altitudeSource = MeasurementSource.DIRECT_HARDWARE,
                     referenceSystem = AltitudeReferenceSystem.MSL_ORTHOMETRIC,
                     conversionStatus = AltitudeConversionStatus.NATIVE_MSL,
-                    geoidModelName = "Platform Provider (Inferred)",
+                    geoidModelName = null,
                     timestampMs = location.time,
                     availability = AvailabilityState.AVAILABLE,
-                    confidence = confidenceFromAccuracy(mslAcc ?: ellipAcc)
+                    confidence = confidenceFromAccuracy(mslAcc)
                 )
             }
         }
 
-        // 2. Spatial geoid separation cache (within ~0.001 deg ~110 m, geoid undulation varies < 1 cm)
         val lat = location.latitude
         val lon = location.longitude
-        if (isCacheHit(lat, lon)) {
-            val sep = cachedSeparationM
-            val msl = applyGeoidSeparation(ellipsoidalM = h, geoidSeparationM = sep)
-            val mslAcc = combineVerticalAccuracy(ellipAcc, cachedMslAccuracyDeltaM)
-            return AltitudeMeasurement(
-                latitude = lat,
-                longitude = lon,
-                ellipsoidalAltitudeM = h,
-                mslAltitudeM = msl,
-                geoidSeparationM = sep,
-                appliedGeoidCorrectionM = -sep,
-                ellipsoidalVerticalAccuracyM = ellipAcc,
-                mslVerticalAccuracyM = mslAcc,
-                altitudeSource = MeasurementSource.EXTERNAL_GEOGRAPHIC,
-                referenceSystem = AltitudeReferenceSystem.MSL_ORTHOMETRIC,
-                conversionStatus = AltitudeConversionStatus.CONVERTED_OFFLINE_GEOID,
-                geoidModelName = "AndroidX Offline Geoid",
-                timestampMs = location.time,
-                availability = AvailabilityState.AVAILABLE,
-                confidence = confidenceFromAccuracy(mslAcc ?: ellipAcc)
-            )
-        }
-
-        // 3. Offline geoid conversion off the main UI thread on a cloned Location
         return withContext(Dispatchers.IO) {
             conversionMutex.withLock {
-                // Re-check cache after acquiring mutex
-                if (isCacheHit(lat, lon)) {
-                    val sep = cachedSeparationM
-                    val msl = applyGeoidSeparation(ellipsoidalM = h, geoidSeparationM = sep)
-                    val mslAcc = combineVerticalAccuracy(ellipAcc, cachedMslAccuracyDeltaM)
+                val correction = cachedCorrection?.takeIf {
+                    abs(lat - it.lat) <= CACHE_CELL_DEG && abs(lon - it.lon) <= CACHE_CELL_DEG
+                } ?: runCatching {
+                    val copy = Location(location)
+                    // Zero input uncertainty exposes the independent geoid model uncertainty.
+                    copy.verticalAccuracyMeters = 0f
+                    if (Build.VERSION.SDK_INT >= 34) {
+                        platformAltitudeConverter?.addMslAltitudeToLocation(context, copy)
+                    } else {
+                        AltitudeConverterCompat.addMslAltitudeToLocation(context, copy)
+                    }
+                    val msl = LocationCompat.getMslAltitudeMeters(copy)
+                    require(msl.isFinite())
+                    val sigma = if (LocationCompat.hasMslAltitudeAccuracy(copy)) {
+                        LocationCompat.getMslAltitudeAccuracyMeters(copy).takeIf { it.isFinite() && it >= 0f }
+                    } else null
+                    Correction(lat, lon, h - msl, sigma).also { cachedCorrection = it }
+                }.getOrNull()
+
+                if (correction != null) {
+                    val mslAcc = correction.sigma?.let { modelSigma ->
+                        ellipAcc?.let { kotlin.math.hypot(it, modelSigma) }
+                    }
                     return@withLock AltitudeMeasurement(
                         latitude = lat,
                         longitude = lon,
                         ellipsoidalAltitudeM = h,
-                        mslAltitudeM = msl,
-                        geoidSeparationM = sep,
-                        appliedGeoidCorrectionM = -sep,
+                        mslAltitudeM = h - correction.separation,
+                        geoidSeparationM = correction.separation,
+                        appliedGeoidCorrectionM = -correction.separation,
                         ellipsoidalVerticalAccuracyM = ellipAcc,
                         mslVerticalAccuracyM = mslAcc,
                         altitudeSource = MeasurementSource.EXTERNAL_GEOGRAPHIC,
                         referenceSystem = AltitudeReferenceSystem.MSL_ORTHOMETRIC,
                         conversionStatus = AltitudeConversionStatus.CONVERTED_OFFLINE_GEOID,
-                        geoidModelName = "AndroidX Offline Geoid",
+                        geoidModelName = modelLabel,
                         timestampMs = location.time,
                         availability = AvailabilityState.AVAILABLE,
-                        confidence = confidenceFromAccuracy(mslAcc ?: ellipAcc)
+                        confidence = confidenceFromAccuracy(mslAcc)
                     )
-                }
-
-                val converted = runCatching {
-                    val copy = Location(location)
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                        platformAltitudeConverter?.addMslAltitudeToLocation(context.applicationContext, copy)
-                    } else {
-                        // Optional AndroidX AltitudeConverterCompat when core-location-altitude is linked
-                        val clazz = Class.forName("androidx.core.location.altitude.AltitudeConverterCompat")
-                        val method = clazz.getMethod("addMslAltitudeToLocation", Context::class.java, Location::class.java)
-                        method.invoke(null, context.applicationContext, copy)
-                    }
-                    copy
-                }.getOrNull()
-
-                if (converted != null && LocationCompat.hasMslAltitude(converted)) {
-                    val msl = LocationCompat.getMslAltitudeMeters(converted)
-                    if (msl.isFinite()) {
-                        val mslAcc = if (LocationCompat.hasMslAltitudeAccuracy(converted)) {
-                            LocationCompat.getMslAltitudeAccuracyMeters(converted).takeIf { it.isFinite() && it >= 0f }
-                        } else null
-                        val sep = computeGeoidSeparation(ellipsoidalM = h, mslM = msl)
-                        cachedLat = lat
-                        cachedLon = lon
-                        cachedSeparationM = sep
-                        cachedMslAccuracyDeltaM = mslAcc
-                        return@withLock AltitudeMeasurement(
-                            latitude = lat,
-                            longitude = lon,
-                            ellipsoidalAltitudeM = h,
-                            mslAltitudeM = msl,
-                            geoidSeparationM = sep,
-                            appliedGeoidCorrectionM = -sep,
-                            ellipsoidalVerticalAccuracyM = ellipAcc,
-                            mslVerticalAccuracyM = mslAcc,
-                            altitudeSource = MeasurementSource.EXTERNAL_GEOGRAPHIC,
-                            referenceSystem = AltitudeReferenceSystem.MSL_ORTHOMETRIC,
-                            conversionStatus = AltitudeConversionStatus.CONVERTED_OFFLINE_GEOID,
-                            geoidModelName = "AndroidX Offline Geoid",
-                            timestampMs = location.time,
-                            availability = AvailabilityState.AVAILABLE,
-                            confidence = confidenceFromAccuracy(mslAcc ?: ellipAcc)
-                        )
-                    }
                 }
 
                 // 4. Clearly labelled WGS84 ellipsoidal fallback
@@ -208,11 +152,7 @@ class AltitudeEstimator(private val context: Context) {
                     mslVerticalAccuracyM = null,
                     altitudeSource = MeasurementSource.DIRECT_HARDWARE,
                     referenceSystem = AltitudeReferenceSystem.WGS84_ELLIPSOID,
-                    conversionStatus = if (converted == null) {
-                        AltitudeConversionStatus.FAILED_CONVERSION
-                    } else {
-                        AltitudeConversionStatus.ELLIPSOID_FALLBACK
-                    },
+                    conversionStatus = AltitudeConversionStatus.FAILED_CONVERSION,
                     geoidModelName = null,
                     timestampMs = location.time,
                     availability = AvailabilityState.ESTIMATED,
@@ -220,11 +160,6 @@ class AltitudeEstimator(private val context: Context) {
                 )
             }
         }
-    }
-
-    private fun isCacheHit(lat: Double, lon: Double): Boolean {
-        if (cachedLat.isNaN() || cachedLon.isNaN() || cachedSeparationM.isNaN()) return false
-        return abs(lat - cachedLat) <= CACHE_CELL_DEG && abs(lon - cachedLon) <= CACHE_CELL_DEG
     }
 
     companion object {
@@ -256,9 +191,6 @@ class AltitudeEstimator(private val context: Context) {
             AltitudeReferenceSystem.RELATIVE,
             AltitudeReferenceSystem.LEGACY_UNKNOWN -> null
         }
-
-        private fun combineVerticalAccuracy(ellipAcc: Float?, mslAcc: Float?): Float? =
-            mslAcc ?: ellipAcc
 
         fun confidenceFromAccuracy(verticalAccuracyM: Float?): MeasurementConfidence = when {
             verticalAccuracyM == null -> MeasurementConfidence.LOW

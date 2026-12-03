@@ -21,6 +21,7 @@ class SustainedDynamicsTracker {
         private const val IMPACT_VERT_G_THRESHOLD = 0.65f
         private const val MIN_SUSTAINED_SAMPLES = 8
         private const val MIN_LEAN_SAMPLES = 5
+        private const val MAX_GAP_NS = 150_000_000L
     }
 
     private data class AccelSample(
@@ -30,18 +31,13 @@ class SustainedDynamicsTracker {
         val valid: Boolean
     )
 
-    private data class LeanSample(
-        val tsNs: Long,
-        val leanDeg: Float
-    )
-
     private val medianBufLong = FloatArray(5)
     private val medianBufLat = FloatArray(5)
     private var medianIdx = 0
     private var medianCount = 0
 
     private val accelWindow = ArrayDeque<AccelSample>(64)
-    private val leanWindow = ArrayDeque<LeanSample>(32)
+    private val leanWindow = ArrayDeque<AccelSample>(32)
 
     private var lastImpactNs = 0L
 
@@ -51,26 +47,52 @@ class SustainedDynamicsTracker {
         private set
     var filteredLatG: Float = 0f
         private set
-    var sustainedLongG: Float = 0f
+    var sustainedLongG: Float? = null
         private set
-    var sustainedLatG: Float = 0f
-        private set
-
-    var sustainedPeakAccelG: Float = 0f
-        private set
-    var sustainedPeakBrakingG: Float = 0f
-        private set
-    var sustainedPeakLateralG: Float = 0f
-        private set
-    var instantaneousPeakAccelG: Float = 0f
-        private set
-    var instantaneousPeakBrakingG: Float = 0f
+    var sustainedLatG: Float? = null
         private set
 
-    var maxLeftLeanDeg: Float = 0f
+    var sustainedPeakAccelG: Float? = null
         private set
-    var maxRightLeanDeg: Float = 0f
+    var sustainedPeakBrakingG: Float? = null
         private set
+    var sustainedPeakLateralG: Float? = null
+        private set
+    var instantaneousPeakAccelG: Float? = null
+        private set
+    var instantaneousPeakBrakingG: Float? = null
+        private set
+
+    var maxLeftLeanDeg: Float? = null
+        private set
+    var maxRightLeanDeg: Float? = null
+        private set
+
+    data class Peaks(
+        val acceleration: Float? = null,
+        val braking: Float? = null,
+        val lateral: Float? = null,
+        val instantaneousAcceleration: Float? = null,
+        val instantaneousBraking: Float? = null,
+        val leftLean: Float? = null,
+        val rightLean: Float? = null
+    )
+
+    fun peaks() = Peaks(
+        sustainedPeakAccelG, sustainedPeakBrakingG, sustainedPeakLateralG,
+        instantaneousPeakAccelG, instantaneousPeakBrakingG, maxLeftLeanDeg, maxRightLeanDeg
+    )
+
+    fun restorePeaks(peaks: Peaks) {
+        reset()
+        sustainedPeakAccelG = peaks.acceleration
+        sustainedPeakBrakingG = peaks.braking
+        sustainedPeakLateralG = peaks.lateral
+        instantaneousPeakAccelG = peaks.instantaneousAcceleration
+        instantaneousPeakBrakingG = peaks.instantaneousBraking
+        maxLeftLeanDeg = peaks.leftLean
+        maxRightLeanDeg = peaks.rightLean
+    }
 
     fun reset() {
         medianIdx = 0
@@ -81,15 +103,15 @@ class SustainedDynamicsTracker {
         isImpactActive = false
         filteredLongG = 0f
         filteredLatG = 0f
-        sustainedLongG = 0f
-        sustainedLatG = 0f
-        sustainedPeakAccelG = 0f
-        sustainedPeakBrakingG = 0f
-        sustainedPeakLateralG = 0f
-        instantaneousPeakAccelG = 0f
-        instantaneousPeakBrakingG = 0f
-        maxLeftLeanDeg = 0f
-        maxRightLeanDeg = 0f
+        sustainedLongG = null
+        sustainedLatG = null
+        sustainedPeakAccelG = null
+        sustainedPeakBrakingG = null
+        sustainedPeakLateralG = null
+        instantaneousPeakAccelG = null
+        instantaneousPeakBrakingG = null
+        maxLeftLeanDeg = null
+        maxRightLeanDeg = null
     }
 
     fun updateAccel(
@@ -99,70 +121,78 @@ class SustainedDynamicsTracker {
         rawVertG: Float,
         isValidSample: Boolean
     ) {
-        if (abs(rawVertG) > IMPACT_VERT_G_THRESHOLD) {
-            lastImpactNs = tsNs
-        }
-        isImpactActive = lastImpactNs > 0L && (tsNs - lastImpactNs) <= IMPACT_HOLD_NS
+        val previous = accelWindow.lastOrNull()
+        if (previous != null && tsNs <= previous.tsNs) return
+        if (previous != null && tsNs - previous.tsNs > MAX_GAP_NS) clearWindows()
 
-        // 5-sample median outlier guard
-        medianBufLong[medianIdx] = rawLongG
-        medianBufLat[medianIdx] = rawLatG
-        medianIdx = (medianIdx + 1) % 5
-        if (medianCount < 5) medianCount++
+        if (abs(rawVertG) > IMPACT_VERT_G_THRESHOLD) lastImpactNs = tsNs
+        isImpactActive = lastImpactNs > 0L && tsNs - lastImpactNs <= IMPACT_HOLD_NS
 
-        filteredLongG = medianOf(medianBufLong, medianCount)
-        filteredLatG = medianOf(medianBufLat, medianCount)
-
-        val cleanValid = isValidSample && !isImpactActive
+        val cleanValid = isValidSample && !isImpactActive && rawLongG.isFinite() && rawLatG.isFinite()
         if (cleanValid) {
-            if (filteredLongG > instantaneousPeakAccelG) instantaneousPeakAccelG = filteredLongG
-            if (-filteredLongG > instantaneousPeakBrakingG) instantaneousPeakBrakingG = -filteredLongG
+            medianBufLong[medianIdx] = rawLongG
+            medianBufLat[medianIdx] = rawLatG
+            medianIdx = (medianIdx + 1) % 5
+            if (medianCount < 5) medianCount++
+            filteredLongG = medianOf(medianBufLong, medianCount)
+            filteredLatG = medianOf(medianBufLat, medianCount)
+            if (filteredLongG > (instantaneousPeakAccelG ?: 0f)) instantaneousPeakAccelG = filteredLongG
+            if (-filteredLongG > (instantaneousPeakBrakingG ?: 0f)) instantaneousPeakBrakingG = -filteredLongG
+        } else {
+            medianCount = 0
+            medianIdx = 0
         }
-
         accelWindow.addLast(AccelSample(tsNs, filteredLongG, filteredLatG, cleanValid))
-        while (accelWindow.size > 1 && (tsNs - accelWindow.first().tsNs) > SUSTAINED_WINDOW_NS) {
-            accelWindow.removeFirst()
-        }
+        val mean = average(accelWindow, tsNs - SUSTAINED_WINDOW_NS, MIN_SUSTAINED_SAMPLES)
+        sustainedLongG = mean?.first
+        sustainedLatG = mean?.second
+        if (mean == null) return
+        val (longitudinal, lateral) = mean
+        if (longitudinal > (sustainedPeakAccelG ?: 0f)) sustainedPeakAccelG = longitudinal
+        if (-longitudinal > (sustainedPeakBrakingG ?: 0f)) sustainedPeakBrakingG = -longitudinal
+        if (abs(lateral) > (sustainedPeakLateralG ?: 0f)) sustainedPeakLateralG = abs(lateral)
+    }
 
-        if (accelWindow.size >= MIN_SUSTAINED_SAMPLES) {
-            var validCount = 0
-            var sumLong = 0f
-            var sumLat = 0f
-            for (s in accelWindow) {
-                if (s.valid) {
-                    validCount++
-                    sumLong += s.longG
-                    sumLat += s.latG
-                }
-            }
-            val coverage = validCount.toFloat() / accelWindow.size.toFloat()
-            if (coverage >= 0.75f && validCount >= MIN_SUSTAINED_SAMPLES) {
-                sustainedLongG = sumLong / validCount
-                sustainedLatG = sumLat / validCount
-                if (sustainedLongG > sustainedPeakAccelG) sustainedPeakAccelG = sustainedLongG
-                if (-sustainedLongG > sustainedPeakBrakingG) sustainedPeakBrakingG = -sustainedLongG
-                if (abs(sustainedLatG) > sustainedPeakLateralG) sustainedPeakLateralG = abs(sustainedLatG)
-            }
-        }
+    fun clearWindows() {
+        accelWindow.clear()
+        leanWindow.clear()
+        medianIdx = 0
+        medianCount = 0
+        lastImpactNs = 0L
+        isImpactActive = false
+        sustainedLongG = null
+        sustainedLatG = null
     }
 
     fun updateLean(tsNs: Long, leanDeg: Float, isValid: Boolean) {
-        if (!isValid) return
-        leanWindow.addLast(LeanSample(tsNs, leanDeg))
-        while (leanWindow.size > 1 && (tsNs - leanWindow.first().tsNs) > LEAN_WINDOW_NS) {
-            leanWindow.removeFirst()
+        val previous = leanWindow.lastOrNull()
+        if (previous != null && tsNs <= previous.tsNs) return
+        if (previous != null && tsNs - previous.tsNs > MAX_GAP_NS) leanWindow.clear()
+        leanWindow.addLast(AccelSample(tsNs, leanDeg, 0f, isValid && leanDeg.isFinite()))
+        val lean = average(leanWindow, tsNs - LEAN_WINDOW_NS, MIN_LEAN_SAMPLES)?.first ?: return
+        if (-lean > (maxLeftLeanDeg ?: 0f)) maxLeftLeanDeg = -lean
+        if (lean > (maxRightLeanDeg ?: 0f)) maxRightLeanDeg = lean
+    }
+
+    private fun average(window: ArrayDeque<AccelSample>, cutoff: Long, minSamples: Int): Pair<Float, Float>? {
+        while (window.size > 1 && window[1].tsNs <= cutoff) window.removeFirst()
+        if (window.first().tsNs > cutoff || !window.last().valid) return null
+        var validTime = 0L
+        var validSamples = 1
+        var longitudinal = 0.0
+        var lateral = 0.0
+        for (index in 1 until window.size) {
+            val previous = window[index - 1]
+            val current = window[index]
+            if (!previous.valid || !current.valid) continue
+            val duration = current.tsNs - maxOf(previous.tsNs, cutoff)
+            validTime += duration
+            validSamples++
+            longitudinal += (previous.longG + current.longG) * 0.5 * duration
+            lateral += (previous.latG + current.latG) * 0.5 * duration
         }
-        if (leanWindow.size >= MIN_LEAN_SAMPLES) {
-            var sum = 0f
-            for (s in leanWindow) sum += s.leanDeg
-            val sustainedLean = sum / leanWindow.size
-            if (sustainedLean < 0f && -sustainedLean > maxLeftLeanDeg) {
-                maxLeftLeanDeg = -sustainedLean
-            }
-            if (sustainedLean > 0f && sustainedLean > maxRightLeanDeg) {
-                maxRightLeanDeg = sustainedLean
-            }
-        }
+        if (validTime < (window.last().tsNs - cutoff) * 0.75 || validSamples < minSamples) return null
+        return (longitudinal / validTime).toFloat() to (lateral / validTime).toFloat()
     }
 
     private fun medianOf(buf: FloatArray, count: Int): Float {

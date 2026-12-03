@@ -99,8 +99,9 @@ fun RoadScreen(
             RoadSenseMapView(
                 latitude = gnss.latitude,
                 longitude = gnss.longitude,
+                hasPosition = gnss.hasPosition && gnss.freshness == com.roadsense.app.core.model.GnssFreshness.FRESH,
                 bearingDeg = dynamics.headingDeg ?: 0f,
-                speedKmh = dynamics.speedKmh ?: 0f,
+                speedKmh = gnss.speedMs.takeIf { gnss.hasSpeed }?.times(3.6f),
                 is3dEnabled = false,
                 headingUp = true,
                 followVehicle = true,

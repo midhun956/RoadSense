@@ -81,11 +81,13 @@ class GnssLocationEngine(
 
     private val locationManager = context.getSystemService(Context.LOCATION_SERVICE) as LocationManager
     private val consumers = CopyOnWriteArraySet<String>()
-    private var isListening = false
+    @Volatile private var isListening = false
+    @Volatile private var lastFixElapsedNanos = 0L
+    @Volatile var droppedSampleCount = 0L
+        private set
     private var currentIntervalMs = 1000L
     private var currentMinDistM = 0f
-    private var lastFixElapsedNanos = 0L
-    @Volatile
+    private var acquisitionGeneration = 0L
     private var lastPublishedElapsedNanos = 0L
     private var stationarySinceElapsedMs = 0L
     private var isStationaryThrottled = false
@@ -106,6 +108,7 @@ class GnssLocationEngine(
 
     private val gnssStatusCallback = object : GnssStatus.Callback() {
         override fun onSatelliteStatusChanged(status: GnssStatus) {
+            if (!isListening) return
             var used = 0
             val total = status.satelliteCount
             for (i in 0 until total) {
@@ -119,22 +122,24 @@ class GnssLocationEngine(
         ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) ==
             PackageManager.PERMISSION_GRANTED
 
+    @Synchronized
     fun addConsumer(consumerId: String) {
         consumers.add(consumerId)
         reconcile()
     }
 
+    @Synchronized
     fun removeConsumer(consumerId: String) {
         consumers.remove(consumerId)
         reconcile()
     }
 
-    fun refreshProfile(isStationary: Boolean = false) {
+    @Synchronized
+    fun refreshProfile(isStationary: Boolean = isStationaryThrottled) {
         if (isListening) {
             val (intervalMs, minDist) = powerProfileManager.effectiveGnssParams(isStationary)
             if (intervalMs != currentIntervalMs || minDist != currentMinDistM) {
-                stopUpdates()
-                startUpdates(intervalMs, minDist)
+                requestUpdates(intervalMs, minDist)
             }
         }
     }
@@ -175,22 +180,33 @@ class GnssLocationEngine(
         lastFixElapsedNanos = 0L
         _gnssState.update { it.copy(fixStatus = GnssFixStatus.SEARCHING, freshness = GnssFreshness.ACQUIRING) }
 
-        runCatching {
-            locationManager.requestLocationUpdates(
-                LocationManager.GPS_PROVIDER,
-                intervalMs,
-                minDistM,
-                locationListener,
-                Looper.getMainLooper()
-            )
-            locationManager.registerGnssStatusCallback(gnssStatusCallback, null)
-        }
+        requestUpdates(intervalMs, minDistM)
+        runCatching { locationManager.registerGnssStatusCallback(gnssStatusCallback, null) }
         startWatchdog()
     }
 
+    @SuppressLint("MissingPermission")
+    private fun requestUpdates(intervalMs: Long, minDistM: Float) {
+        currentIntervalMs = intervalMs
+        currentMinDistM = minDistM
+        runCatching {
+            locationManager.requestLocationUpdates(
+                LocationManager.GPS_PROVIDER, intervalMs, minDistM, locationListener, Looper.getMainLooper()
+            )
+        }
+    }
+
     private fun stopUpdates() {
-        if (!isListening) return
         isListening = false
+        acquisitionGeneration++
+        lastFixElapsedNanos = 0L
+        lastPublishedElapsedNanos = 0L
+        val status = _gnssState.value.fixStatus
+        _gnssState.value = GnssState(fixStatus = when (status) {
+            GnssFixStatus.NO_PERMISSION, GnssFixStatus.DISABLED -> status
+            else -> GnssState().fixStatus
+        })
+        _basicTelemetry.value = BasicGnssTelemetry()
         watchdogJob?.cancel()
         watchdogJob = null
         runCatching { locationManager.removeUpdates(locationListener) }
@@ -199,7 +215,7 @@ class GnssLocationEngine(
 
     private fun startWatchdog() {
         watchdogJob?.cancel()
-        watchdogJob = scope.launch(Dispatchers.Default) {
+        watchdogJob = scope.launch(Dispatchers.Main.immediate) {
             while (isListening) {
                 delay(1_000L)
                 val lastNanos = lastFixElapsedNanos
@@ -212,7 +228,8 @@ class GnssLocationEngine(
                                 fixStatus = GnssFixStatus.LOST,
                                 freshness = GnssFreshness.LOST,
                                 sampleAgeMs = ageMs,
-                                speedMs = 0f
+                                speedMs = 0f, hasSpeed = false, hasBearing = false, hasPosition = false,
+                                altitudeM = null, ellipsoidalAltitudeM = null, mslAltitudeM = null
                             )
                         }
                         _basicTelemetry.update {
@@ -229,11 +246,13 @@ class GnssLocationEngine(
                             it.copy(
                                 fixStatus = GnssFixStatus.STALE,
                                 freshness = GnssFreshness.STALE,
-                                sampleAgeMs = ageMs
+                                sampleAgeMs = ageMs, hasSpeed = false, hasBearing = false, altitudeM = null,
+                                ellipsoidalAltitudeM = null, mslAltitudeM = null
                             )
                         }
                         _basicTelemetry.update {
                             it.copy(
+                                speedKmh = null, courseDeg = null, altitudeM = null,
                                 speedAvailability = AvailabilityState.STALE,
                                 freshness = GnssFreshness.STALE,
                                 sampleAgeMs = ageMs
@@ -245,31 +264,30 @@ class GnssLocationEngine(
         }
     }
 
+    @Synchronized
     private fun onNewLocation(loc: Location) {
+        if (!isListening) return
+        if (loc.latitude !in -90.0..90.0 || loc.longitude !in -180.0..180.0) return
         val fixNanos = loc.elapsedRealtimeNanos
         // Deduplicate identical or out-of-order fixes
-        if (fixNanos <= 0L || fixNanos <= lastFixElapsedNanos) return
+        if (SystemClock.elapsedRealtimeNanos() - fixNanos !in 0L..STALE_THRESHOLD_MS * 1_000_000L || fixNanos <= lastFixElapsedNanos) return
         val horizAcc = if (loc.hasAccuracy()) loc.accuracy else 999f
-        if (horizAcc > MAX_ACCEPTED_ACCURACY_M) return
+        if (horizAcc !in 0f..MAX_ACCEPTED_ACCURACY_M) return
 
         lastFixElapsedNanos = fixNanos
         val fix = if (loc.hasAltitude()) GnssFixStatus.FIX_3D else GnssFixStatus.FIX_2D
-        val altM = if (loc.hasAltitude()) loc.altitude else null
-        val vertAcc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && loc.hasVerticalAccuracy()) {
-            loc.verticalAccuracyMeters
-        } else null
         val speedAcc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && loc.hasSpeedAccuracy()) {
-            loc.speedAccuracyMetersPerSecond
+            loc.speedAccuracyMetersPerSecond.takeIf { it.isFinite() && it >= 0f }
         } else null
         val bearingAcc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && loc.hasBearingAccuracy()) {
-            loc.bearingAccuracyDegrees
+            loc.bearingAccuracyDegrees.takeIf { it.isFinite() && it >= 0f }
         } else null
 
-        val speedMs = if (loc.hasSpeed()) loc.speed.coerceAtLeast(0f) else 0f
+        val speedMs = loc.speed.takeIf { loc.hasSpeed() && it.isFinite() && it >= 0f } ?: 0f
 
         // Stationary GNSS interval optimization without breaking ride start detection
         val nowMonoMs = SystemClock.elapsedRealtime()
-        if (speedMs < 0.8f) {
+        if (loc.hasSpeed() && speedMs < 0.8f) {
             if (stationarySinceElapsedMs == 0L) {
                 stationarySinceElapsedMs = nowMonoMs
             } else if (!isStationaryThrottled && (nowMonoMs - stationarySinceElapsedMs) >= 15_000L) {
@@ -285,87 +303,88 @@ class GnssLocationEngine(
         }
 
         val locCopy = Location(loc)
-        val hasSpeed = loc.hasSpeed()
-        val hasBearing = loc.hasBearing()
+        val hasSpeed = loc.hasSpeed() && loc.speed.isFinite() && loc.speed >= 0f
+        val hasBearing = loc.hasBearing() && loc.bearing.isFinite() && (bearingAcc ?: 0f) < 35f
         val bearingDeg = if (hasBearing) loc.bearing else 0f
         val lat = loc.latitude
         val lon = loc.longitude
         val timeMs = loc.time
 
-        scope.launch(Dispatchers.Default) {
+        lastFixElapsedNanos = fixNanos
+        val generation = acquisitionGeneration
+        _gnssState.update {
+            GnssState(
+                fixStatus = fix, freshness = GnssFreshness.FRESH,
+                latitude = lat, longitude = lon, hasPosition = true,
+                speedMs = speedMs, hasSpeed = hasSpeed, speedAccuracyMps = speedAcc,
+                bearingDeg = bearingDeg, hasBearing = hasBearing, bearingAccuracyDeg = bearingAcc,
+                accuracyM = horizAcc, timestampMs = timeMs, elapsedRealtimeNanos = fixNanos,
+                sampleAgeMs = 0L, satellitesUsed = it.satellitesUsed, satellitesInView = it.satellitesInView
+            )
+        }
+        _basicTelemetry.value = BasicGnssTelemetry(
+            speedKmh = if (hasSpeed) speedMs * 3.6f else null,
+            speedAvailability = if (hasSpeed) AvailabilityState.AVAILABLE else AvailabilityState.UNAVAILABLE,
+            courseDeg = if (hasBearing) bearingDeg else null,
+            accuracyM = horizAcc, speedAccuracyKmh = speedAcc?.let { it * 3.6f },
+            freshness = GnssFreshness.FRESH, sampleAgeMs = 0L
+        )
+        scope.launch(Dispatchers.Main) {
             val altEstimate = altitudeEstimator.estimateFromLocation(locCopy)
-            if (fixNanos < lastPublishedElapsedNanos) return@launch
-            lastPublishedElapsedNanos = fixNanos
+            synchronized(this@GnssLocationEngine) {
+                if (!isListening || generation != acquisitionGeneration || fixNanos <= lastPublishedElapsedNanos ||
+                    SystemClock.elapsedRealtimeNanos() - fixNanos >= STALE_THRESHOLD_MS * 1_000_000L
+                ) return@launch
+                lastPublishedElapsedNanos = fixNanos
+                val primaryAlt = altEstimate.primaryAltitudeM
+                val effectiveVertAcc = altEstimate.primaryVerticalAccuracyM
+                val sample = GnssLocationSample(
+                    latitude = lat,
+                    longitude = lon,
+                    altitudeM = primaryAlt,
+                    ellipsoidalAltitudeM = altEstimate.ellipsoidalAltitudeM,
+                    mslAltitudeM = altEstimate.mslAltitudeM,
+                    geoidSeparationM = altEstimate.geoidSeparationM,
+                    appliedGeoidCorrectionM = altEstimate.appliedGeoidCorrectionM,
+                    verticalAccuracyM = effectiveVertAcc,
+                    mslVerticalAccuracyM = altEstimate.mslVerticalAccuracyM,
+                    altitudeSource = altEstimate.altitudeSource,
+                    altitudeReferenceSystem = altEstimate.referenceSystem,
+                    altitudeConversionStatus = altEstimate.conversionStatus,
+                    geoidModelName = altEstimate.geoidModelName,
+                    speedMs = speedMs,
+                    hasSpeed = hasSpeed,
+                    speedAccuracyMps = speedAcc,
+                    bearingDeg = bearingDeg,
+                    hasBearing = hasBearing,
+                    bearingAccuracyDeg = bearingAcc,
+                    horizontalAccuracyM = horizAcc,
+                    timestampMs = timeMs,
+                    elapsedRealtimeNanos = fixNanos
+                )
+                if (!_locationSamples.tryEmit(sample)) droppedSampleCount++
 
-            val primaryAlt = altEstimate.primaryAltitudeM
-            val effectiveVertAcc = altEstimate.primaryVerticalAccuracyM ?: vertAcc
-
-            val sample = GnssLocationSample(
-                latitude = lat,
-                longitude = lon,
-                altitudeM = primaryAlt,
-                ellipsoidalAltitudeM = altEstimate.ellipsoidalAltitudeM,
-                mslAltitudeM = altEstimate.mslAltitudeM,
-                geoidSeparationM = altEstimate.geoidSeparationM,
-                appliedGeoidCorrectionM = altEstimate.appliedGeoidCorrectionM,
-                verticalAccuracyM = effectiveVertAcc,
-                mslVerticalAccuracyM = altEstimate.mslVerticalAccuracyM,
-                altitudeSource = altEstimate.altitudeSource,
-                altitudeReferenceSystem = altEstimate.referenceSystem,
-                altitudeConversionStatus = altEstimate.conversionStatus,
-                geoidModelName = altEstimate.geoidModelName,
-                speedMs = speedMs,
-                hasSpeed = hasSpeed,
-                speedAccuracyMps = speedAcc,
-                bearingDeg = bearingDeg,
-                hasBearing = hasBearing,
-                bearingAccuracyDeg = bearingAcc,
-                horizontalAccuracyM = horizAcc,
-                timestampMs = timeMs,
-                elapsedRealtimeNanos = fixNanos
-            )
-            _locationSamples.tryEmit(sample)
-
-            _gnssState.value = _gnssState.value.copy(
-                fixStatus = fix,
-                freshness = GnssFreshness.FRESH,
-                latitude = lat,
-                longitude = lon,
-                hasPosition = true,
-                altitudeM = primaryAlt,
-                ellipsoidalAltitudeM = altEstimate.ellipsoidalAltitudeM,
-                mslAltitudeM = altEstimate.mslAltitudeM,
-                geoidSeparationM = altEstimate.geoidSeparationM,
-                appliedGeoidCorrectionM = altEstimate.appliedGeoidCorrectionM,
-                verticalAccuracyM = effectiveVertAcc,
-                mslVerticalAccuracyM = altEstimate.mslVerticalAccuracyM,
-                altitudeSource = altEstimate.altitudeSource,
-                altitudeReferenceSystem = altEstimate.referenceSystem,
-                altitudeConversionStatus = altEstimate.conversionStatus,
-                geoidModelName = altEstimate.geoidModelName,
-                speedMs = speedMs,
-                hasSpeed = hasSpeed,
-                speedAccuracyMps = speedAcc,
-                bearingDeg = if (hasBearing) bearingDeg else _gnssState.value.bearingDeg,
-                hasBearing = hasBearing,
-                bearingAccuracyDeg = bearingAcc,
-                accuracyM = horizAcc,
-                timestampMs = timeMs,
-                elapsedRealtimeNanos = fixNanos,
-                sampleAgeMs = 0L
-            )
-
-            _basicTelemetry.value = BasicGnssTelemetry(
-                speedKmh = if (hasSpeed) speedMs * 3.6f else null,
-                speedAvailability = if (hasSpeed) AvailabilityState.AVAILABLE else AvailabilityState.UNAVAILABLE,
-                courseDeg = if (hasBearing) bearingDeg else null,
-                altitudeM = primaryAlt,
-                altitudeReferenceSystem = altEstimate.referenceSystem,
-                accuracyM = horizAcc,
-                speedAccuracyKmh = speedAcc?.let { it * 3.6f },
-                freshness = GnssFreshness.FRESH,
-                sampleAgeMs = 0L
-            )
+                _gnssState.update {
+                    if (it.elapsedRealtimeNanos != fixNanos || it.freshness != GnssFreshness.FRESH) it
+                    else it.copy(
+                        altitudeM = primaryAlt,
+                        ellipsoidalAltitudeM = altEstimate.ellipsoidalAltitudeM,
+                        mslAltitudeM = altEstimate.mslAltitudeM,
+                        geoidSeparationM = altEstimate.geoidSeparationM,
+                        appliedGeoidCorrectionM = altEstimate.appliedGeoidCorrectionM,
+                        verticalAccuracyM = effectiveVertAcc,
+                        ellipsoidalVerticalAccuracyM = altEstimate.ellipsoidalVerticalAccuracyM,
+                        mslVerticalAccuracyM = altEstimate.mslVerticalAccuracyM,
+                        altitudeSource = altEstimate.altitudeSource,
+                        altitudeReferenceSystem = altEstimate.referenceSystem,
+                        altitudeConversionStatus = altEstimate.conversionStatus,
+                        geoidModelName = altEstimate.geoidModelName
+                    )
+                }
+                if (_gnssState.value.elapsedRealtimeNanos == fixNanos) {
+                    _basicTelemetry.update { it.copy(altitudeM = primaryAlt, altitudeReferenceSystem = altEstimate.referenceSystem) }
+                }
+            }
         }
     }
 }

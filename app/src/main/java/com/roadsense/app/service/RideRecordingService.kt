@@ -41,6 +41,13 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
+import com.roadsense.app.core.fusion.SustainedDynamicsTracker
+import com.roadsense.app.core.model.MountingCalibration
+import com.roadsense.app.hardware.sensor.SensorSubscriptionRequest
+import android.hardware.Sensor
+import kotlinx.serialization.json.Json
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.time.Instant
@@ -76,8 +83,18 @@ class RideRecordingService : Service() {
         val isScreenOn: StateFlow<Boolean> = _isScreenOn.asStateFlow()
     }
 
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val statsMutex = Mutex()
+    private val commandMutex = Mutex()
+    private val checkpointMutex = Mutex()
+    private val mountedPeaks = SustainedDynamicsTracker()
+    private var validMountedPoints = 0
+    private var unavailableMountedPoints = 0
+    private var motionOwned = false
+    private var recordingSinceNs = 0L
+    private var activeCalibration: MountingCalibration? = null
+    private var pressureJob: Job? = null
+
     private val gnssDynamicsEstimator = GnssDynamicsEstimator()
     private val elevationEstimator = ElevationAndGradientEstimator()
 
@@ -93,7 +110,7 @@ class RideRecordingService : Service() {
     private var segmentIndex: Int = 0
     private var lastLat = Double.NaN
     private var lastLon = Double.NaN
-    private var lastAlt = Double.NaN
+    private var lastAccuracyM = 0f
     private var minAltM: Float? = null
     private var maxAltM: Float? = null
     private var lastAltRefSystem: AltitudeReferenceSystem = AltitudeReferenceSystem.WGS84_ELLIPSOID
@@ -106,6 +123,7 @@ class RideRecordingService : Service() {
     private var roughDistM = 0.0
     private var smoothDistM = 0.0
 
+    private val pendingEvents = mutableListOf<RoadEventEntity>()
     private val pendingPoints = mutableListOf<TrackPointEntity>()
 
     private val screenReceiver = object : BroadcastReceiver() {
@@ -154,311 +172,389 @@ class RideRecordingService : Service() {
 
     private fun startRecording() {
         serviceScope.launch {
-            statsMutex.withLock {
-                val curState = _stats.value.state
-                if (curState == RecordingState.STARTING ||
-                    curState == RecordingState.RECORDING ||
-                    curState == RecordingState.PAUSED ||
-                    curState == RecordingState.STOPPING
-                ) {
-                    return@launch
+            commandMutex.withLock {
+                statsMutex.withLock {
+                    val curState = _stats.value.state
+                    if (curState == RecordingState.STARTING ||
+                        curState == RecordingState.RECORDING ||
+                        curState == RecordingState.PAUSED ||
+                        curState == RecordingState.STOPPING
+                    ) {
+                        return@launch
+                    }
+                    _stats.value = _stats.value.copy(state = RecordingState.STARTING)
                 }
-                _stats.value = _stats.value.copy(state = RecordingState.STARTING)
-            }
 
-            ServiceCompat.startForeground(
-                this@RideRecordingService,
-                NOTIFICATION_ID,
-                buildNotification("Starting ride…"),
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
-            )
-
-            val container = (application as RoadSenseApp).container
-            val settings = container.settingsRepository.settings.first()
-            activeMountType = settings.calibration.mountType
-            activeConfig = when {
-                activeMountType == MountType.POCKET && settings.recordingConfig == RecordingConfig.FIXED_MOUNT ->
-                    RecordingConfig.POCKET_BASIC
-                activeMountType != MountType.POCKET -> RecordingConfig.FIXED_MOUNT
-                else -> settings.recordingConfig
-            }
-
-            val isFixedCalibrated = activeConfig == RecordingConfig.FIXED_MOUNT && settings.calibration.isCalibrated
-            val dynamicsAvail = when {
-                activeConfig == RecordingConfig.POCKET_BASIC -> AvailabilityState.REQUIRES_FIXED_MOUNT
-                activeConfig == RecordingConfig.POCKET_ENHANCED -> AvailabilityState.ESTIMATED
-                !settings.calibration.isCalibrated -> AvailabilityState.UNCALIBRATED
-                else -> AvailabilityState.AVAILABLE
-            }
-            val roadAvail = if (isFixedCalibrated) AvailabilityState.AVAILABLE else AvailabilityState.REQUIRES_FIXED_MOUNT
-
-            // Demand-based sensor activation: Pocket Basic uses GNSS ONLY
-            container.gnssEngine.addConsumer(CONSUMER_ID)
-            if (isFixedCalibrated) {
-                container.sensorFusionEngine.start(requireMotionSensors = true)
-                container.roadIntelligenceEngine.start()
-                container.sensorFusionEngine.resetSessionPeaks()
-                container.roadIntelligenceEngine.resetSession()
-            }
-
-            val nowWallMs = System.currentTimeMillis()
-            val nowMonoMs = SystemClock.elapsedRealtime()
-            lastTickElapsedMs = nowMonoMs
-            lastCheckpointElapsedMs = nowMonoMs
-            segmentIndex = 0
-            resetLocationBaselines()
-            minAltM = null
-            maxAltM = null
-            lastAltRefSystem = AltitudeReferenceSystem.WGS84_ELLIPSOID
-            lastGeoidSepM = null
-            lastAppliedCorrM = null
-            gnssPeakAccelG = null
-            gnssPeakBrakingG = null
-            gnssPeakLateralG = null
-            isTwoWheelerActive = settings.vehicleType == VehicleType.TWO_WHEELER
-            gnssDynamicsEstimator.reset()
-            elevationEstimator.reset()
-            roughDistM = 0.0
-            smoothDistM = 0.0
-
-            container.database.rideDao().markStaleActiveRidesInterrupted()
-            val label = DateTimeFormatter.ofPattern("MMM dd, HH:mm", Locale.getDefault())
-                .withZone(ZoneId.systemDefault())
-                .format(Instant.ofEpochMilli(nowWallMs))
-
-            currentRideId = container.database.rideDao().insertRide(
-                RideEntity(
-                    name = "Ride $label",
-                    vehicleType = settings.vehicleType.name,
-                    mountType = activeMountType.name,
-                    recordingConfig = activeConfig.name,
-                    dynamicsAvailability = dynamicsAvail.name,
-                    roadIntelAvailability = roadAvail.name,
-                    recoveryState = "RECORDING",
-                    startTimeMs = nowWallMs,
-                    lastCheckpointMs = nowWallMs,
-                    powerProfile = settings.powerProfile.name,
-                    isActive = true
+                ServiceCompat.startForeground(
+                    this@RideRecordingService,
+                    NOTIFICATION_ID,
+                    buildNotification("Starting ride…"),
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
                 )
-            )
 
-            statsMutex.withLock {
-                _stats.value = ActiveRideStats(
-                    rideId = currentRideId,
-                    state = RecordingState.RECORDING,
-                    recordingConfig = activeConfig,
-                    dynamicsAvailability = dynamicsAvail,
-                    roadIntelAvailability = roadAvail
+                val container = (application as RoadSenseApp).container
+                val settings = container.settingsRepository.settings.first()
+                activeMountType = settings.calibration.mountType
+                activeConfig = when {
+                    activeMountType == MountType.POCKET && settings.recordingConfig == RecordingConfig.FIXED_MOUNT ->
+                        RecordingConfig.POCKET_BASIC
+                    activeMountType != MountType.POCKET -> RecordingConfig.FIXED_MOUNT
+                    else -> settings.recordingConfig
+                }
+
+                val isFixedCalibrated = activeConfig == RecordingConfig.FIXED_MOUNT && settings.calibration.isCalibrated
+                val dynamicsAvail = when {
+                    activeConfig == RecordingConfig.POCKET_BASIC -> AvailabilityState.REQUIRES_FIXED_MOUNT
+                    activeConfig == RecordingConfig.POCKET_ENHANCED -> AvailabilityState.ESTIMATED
+                    !settings.calibration.isCalibrated -> AvailabilityState.UNCALIBRATED
+                    else -> AvailabilityState.AVAILABLE
+                }
+                val roadAvail = if (isFixedCalibrated) AvailabilityState.AVAILABLE else AvailabilityState.REQUIRES_FIXED_MOUNT
+
+                activeCalibration = settings.calibration
+                mountedPeaks.reset()
+                validMountedPoints = 0
+                unavailableMountedPoints = 0
+                val nowWallMs = System.currentTimeMillis()
+                val nowMonoMs = SystemClock.elapsedRealtime()
+                lastTickElapsedMs = nowMonoMs
+                lastCheckpointElapsedMs = nowMonoMs
+                segmentIndex = 0
+                resetLocationBaselines()
+                minAltM = null
+                maxAltM = null
+                lastAltRefSystem = AltitudeReferenceSystem.WGS84_ELLIPSOID
+                lastGeoidSepM = null
+                lastAppliedCorrM = null
+                gnssPeakAccelG = null
+                gnssPeakBrakingG = null
+                gnssPeakLateralG = null
+                isTwoWheelerActive = settings.vehicleType == VehicleType.TWO_WHEELER
+                gnssDynamicsEstimator.reset()
+                elevationEstimator.reset()
+                roughDistM = 0.0
+                smoothDistM = 0.0
+
+                container.database.rideDao().markStaleActiveRidesInterrupted()
+                val label = DateTimeFormatter.ofPattern("MMM dd, HH:mm", Locale.getDefault())
+                    .withZone(ZoneId.systemDefault())
+                    .format(Instant.ofEpochMilli(nowWallMs))
+
+                currentRideId = container.database.rideDao().insertRide(
+                    RideEntity(
+                        name = "Ride $label",
+                        vehicleType = settings.vehicleType.name,
+                        mountType = activeMountType.name,
+                        recordingCalibration = Json.encodeToString(settings.calibration),
+                        recordingConfig = activeConfig.name,
+                        dynamicsAvailability = dynamicsAvail.name,
+                        roadIntelAvailability = roadAvail.name,
+                        recoveryState = "RECORDING",
+                        startTimeMs = nowWallMs,
+                        lastCheckpointMs = nowWallMs,
+                        powerProfile = settings.powerProfile.name,
+                        isActive = true
+                    )
                 )
+
+                statsMutex.withLock {
+                    _stats.value = ActiveRideStats(
+                        rideId = currentRideId,
+                        state = RecordingState.RECORDING,
+                        recordingConfig = activeConfig,
+                        dynamicsAvailability = dynamicsAvail,
+                        roadIntelAvailability = roadAvail
+                    )
+                }
+                recordingSinceNs = SystemClock.elapsedRealtimeNanos()
+                container.gnssEngine.addConsumer(CONSUMER_ID)
+                if (isFixedCalibrated) {
+                    container.roadIntelligenceEngine.resetSession()
+                    startMotion()
+                }
+                updateNotification("Recording (${activeConfig.name.replace('_', ' ')})")
+                startCollectionLoops()
             }
-            updateNotification("Recording (${activeConfig.name.replace('_', ' ')})")
-            startCollectionLoops()
         }
     }
 
     private fun recoverInterruptedRide(rideId: Long) {
         serviceScope.launch {
-            val container = (application as RoadSenseApp).container
-            val ride = if (rideId > 0L) {
-                container.database.rideDao().getRide(rideId)
-            } else {
-                container.database.rideDao().getInterruptedOrActiveRide()
-            }
-            if (ride == null) {
-                stopSelf()
-                return@launch
-            }
+            commandMutex.withLock {
+                if (_stats.value.state != RecordingState.IDLE) return@launch
+                val container = (application as RoadSenseApp).container
+                val ride = if (rideId > 0L) {
+                    container.database.rideDao().getRide(rideId)
+                } else {
+                    container.database.rideDao().getInterruptedOrActiveRide()
+                }
+                if (ride == null || ride.recoveryState == "COMPLETED" || ride.endTimeMs > 0L) {
+                    stopSelf()
+                    return@launch
+                }
 
-            ServiceCompat.startForeground(
-                this@RideRecordingService,
-                NOTIFICATION_ID,
-                buildNotification("Recovering ride…"),
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
-            )
-
-            statsMutex.withLock {
-                _stats.value = _stats.value.copy(state = RecordingState.RECOVERING)
-            }
-
-            currentRideId = ride.id
-            activeConfig = runCatching { RecordingConfig.valueOf(ride.recordingConfig) }.getOrDefault(RecordingConfig.POCKET_BASIC)
-            activeMountType = runCatching { MountType.valueOf(ride.mountType) }.getOrDefault(MountType.POCKET)
-            val existingPoints = container.database.trackPointDao().getPointsForRide(ride.id)
-            segmentIndex = (existingPoints.maxOfOrNull { it.segmentIndex } ?: 0) + 1
-            resetLocationBaselines()
-
-            val nowMonoMs = SystemClock.elapsedRealtime()
-            lastTickElapsedMs = nowMonoMs
-            lastCheckpointElapsedMs = nowMonoMs
-            roughDistM = ride.roughDistanceM ?: 0.0
-            smoothDistM = ride.smoothDistanceM ?: 0.0
-
-            val dynAvail = runCatching { AvailabilityState.valueOf(ride.dynamicsAvailability) }.getOrDefault(AvailabilityState.UNAVAILABLE)
-            val roadAvail = runCatching { AvailabilityState.valueOf(ride.roadIntelAvailability) }.getOrDefault(AvailabilityState.UNAVAILABLE)
-
-            container.gnssEngine.addConsumer(CONSUMER_ID)
-            if (activeConfig == RecordingConfig.FIXED_MOUNT && roadAvail == AvailabilityState.AVAILABLE) {
-                container.sensorFusionEngine.start(requireMotionSensors = true)
-                container.roadIntelligenceEngine.start()
-            }
-
-            container.database.rideDao().updateRide(ride.copy(isActive = true, recoveryState = "RECORDING"))
-            statsMutex.withLock {
-                _stats.value = ActiveRideStats(
-                    rideId = ride.id,
-                    state = RecordingState.RECORDING,
-                    recordingConfig = activeConfig,
-                    distanceMeters = ride.distanceMeters,
-                    totalDurationMs = ride.movingDurationMs + ride.stoppedDurationMs,
-                    movingDurationMs = ride.movingDurationMs,
-                    stoppedDurationMs = ride.stoppedDurationMs,
-                    pausedDurationMs = ride.pausedDurationMs,
-                    avgSpeedKmh = ride.avgSpeedKmh,
-                    maxSpeedKmh = ride.maxSpeedKmh,
-                    elevationGainM = ride.elevationGainM,
-                    elevationLossM = ride.elevationLossM,
-                    potholeCount = ride.potholeCount,
-                    bumpCount = ride.bumpCount,
-                    comfortScore = ride.comfortScore,
-                    dynamicsAvailability = dynAvail,
-                    roadIntelAvailability = roadAvail
+                ServiceCompat.startForeground(
+                    this@RideRecordingService,
+                    NOTIFICATION_ID,
+                    buildNotification("Recovering ride…"),
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
                 )
+
+                statsMutex.withLock {
+                    _stats.value = _stats.value.copy(state = RecordingState.RECOVERING)
+                }
+
+                if (_stats.value.state != RecordingState.RECOVERING) return@launch
+                val settings = container.settingsRepository.settings.first()
+                val savedCalibration = ride.recordingCalibration?.let { encoded ->
+                    runCatching { Json.decodeFromString<MountingCalibration>(encoded) }.getOrNull()
+                }
+                activeCalibration = (savedCalibration ?: settings.calibration).takeIf {
+                    it.isCalibrated && it.mountType.name == ride.mountType && it.vehicleType.name == ride.vehicleType
+                }
+                isTwoWheelerActive = ride.vehicleType == VehicleType.TWO_WHEELER.name
+                val wasPaused = ride.recoveryState == "PAUSED"
+                currentRideId = ride.id
+                activeConfig = runCatching { RecordingConfig.valueOf(ride.recordingConfig) }.getOrDefault(RecordingConfig.POCKET_BASIC)
+                activeMountType = runCatching { MountType.valueOf(ride.mountType) }.getOrDefault(MountType.POCKET)
+                val existingPoints = container.database.trackPointDao().getPointsForRide(ride.id)
+                segmentIndex = (existingPoints.maxOfOrNull { it.segmentIndex } ?: 0) + 1
+                resetLocationBaselines()
+
+                val nowMonoMs = SystemClock.elapsedRealtime()
+                lastTickElapsedMs = nowMonoMs
+                lastCheckpointElapsedMs = nowMonoMs
+                roughDistM = ride.roughDistanceM ?: 0.0
+                smoothDistM = ride.smoothDistanceM ?: 0.0
+
+                val dynAvail = runCatching { AvailabilityState.valueOf(ride.dynamicsAvailability) }.getOrDefault(AvailabilityState.UNAVAILABLE)
+                val roadAvail = runCatching { AvailabilityState.valueOf(ride.roadIntelAvailability) }.getOrDefault(AvailabilityState.UNAVAILABLE)
+
+                elevationEstimator.restoreTotals(ride.elevationGainM ?: 0f, ride.elevationLossM ?: 0f)
+                minAltM = ride.minAltM
+                maxAltM = ride.maxAltM
+                lastAltRefSystem = runCatching { AltitudeReferenceSystem.valueOf(ride.altitudeReferenceSystem) }
+                    .getOrDefault(AltitudeReferenceSystem.LEGACY_UNKNOWN)
+                lastGeoidSepM = ride.geoidSeparationM
+                lastAppliedCorrM = ride.appliedGeoidCorrectionM
+                mountedPeaks.restorePeaks(SustainedDynamicsTracker.Peaks(
+                    ride.peakAccelG, ride.peakBrakingG, ride.peakLateralG,
+                    ride.instantaneousPeakAccelG, ride.instantaneousPeakBrakingG,
+                    ride.maxLeftLeanDeg, ride.maxRightLeanDeg
+                ))
+                validMountedPoints = ride.validMountedPoints ?: 0
+                unavailableMountedPoints = ride.unavailableMountedPoints ?: 0
+                gnssPeakAccelG = ride.peakAccelG
+                gnssPeakBrakingG = ride.peakBrakingG
+                gnssPeakLateralG = ride.peakLateralG
+                container.roadIntelligenceEngine.restoreSession(ride.comfortSum, ride.comfortWindowCount, ride.potholeCount, ride.bumpCount)
+                container.database.rideDao().updateRide(ride.copy(isActive = true, recoveryState = if (wasPaused) "PAUSED" else "RECORDING"))
+                statsMutex.withLock {
+                    _stats.value = ActiveRideStats(
+                        rideId = ride.id,
+                        state = if (wasPaused) RecordingState.PAUSED else RecordingState.RECORDING,
+                        recordingConfig = activeConfig,
+                        distanceMeters = ride.distanceMeters,
+                        totalDurationMs = ride.movingDurationMs + ride.stoppedDurationMs,
+                        movingDurationMs = ride.movingDurationMs,
+                        stoppedDurationMs = ride.stoppedDurationMs,
+                        pausedDurationMs = ride.pausedDurationMs,
+                        avgSpeedKmh = ride.avgSpeedKmh,
+                        maxSpeedKmh = ride.maxSpeedKmh,
+                        elevationGainM = ride.elevationGainM,
+                        elevationLossM = ride.elevationLossM,
+                        potholeCount = ride.potholeCount,
+                        bumpCount = ride.bumpCount,
+                        comfortScore = ride.comfortScore,
+                        dynamicsAvailability = dynAvail,
+                        roadIntelAvailability = roadAvail
+                    )
+                }
+                if (!wasPaused) {
+                    recordingSinceNs = SystemClock.elapsedRealtimeNanos()
+                    container.gnssEngine.addConsumer(CONSUMER_ID)
+                    if (roadAvail == AvailabilityState.AVAILABLE && activeCalibration != null) startMotion()
+                }
+                startCollectionLoops()
             }
-            startCollectionLoops()
         }
     }
 
     private fun pauseRecording() {
         serviceScope.launch {
-            statsMutex.withLock {
-                if (_stats.value.state != RecordingState.RECORDING) return@launch
-                _stats.value = _stats.value.copy(state = RecordingState.PAUSED)
-                lastTickElapsedMs = SystemClock.elapsedRealtime()
+            commandMutex.withLock {
+                statsMutex.withLock {
+                    if (_stats.value.state != RecordingState.RECORDING) return@launch
+                    _stats.value = _stats.value.copy(state = RecordingState.PAUSED)
+                    lastTickElapsedMs = SystemClock.elapsedRealtime()
+                }
+                // Reset location baselines so movement while paused never adds distance or connects GPX segments
+                resetLocationBaselines()
+                segmentIndex++
+                releaseAllRecordingConsumers()
+                flushCheckpointLocked()
+                updateNotification("Ride paused")
             }
-            // Reset location baselines so movement while paused never adds distance or connects GPX segments
-            resetLocationBaselines()
-            segmentIndex++
-            flushCheckpointLocked(isPaused = true)
-
-            // Suspend motion sensors during pause while keeping GNSS consumer ready or paused cleanly
-            val container = (application as RoadSenseApp).container
-            if (activeConfig == RecordingConfig.FIXED_MOUNT) {
-                container.sensorFusionEngine.stop()
-                container.roadIntelligenceEngine.stop()
-            }
-            updateNotification("Ride paused")
         }
     }
 
     private fun resumeRecording() {
         serviceScope.launch {
-            statsMutex.withLock {
-                if (_stats.value.state != RecordingState.PAUSED) return@launch
-                lastTickElapsedMs = SystemClock.elapsedRealtime()
-                resetLocationBaselines()
-                _stats.value = _stats.value.copy(state = RecordingState.RECORDING)
+            commandMutex.withLock {
+                statsMutex.withLock {
+                    if (_stats.value.state != RecordingState.PAUSED) return@launch
+                    lastTickElapsedMs = SystemClock.elapsedRealtime()
+                    resetLocationBaselines()
+                    _stats.value = _stats.value.copy(state = RecordingState.RECORDING)
+                }
+                recordingSinceNs = SystemClock.elapsedRealtimeNanos()
+                val container = (application as RoadSenseApp).container
+                container.gnssEngine.addConsumer(CONSUMER_ID)
+                if (_stats.value.roadIntelAvailability == AvailabilityState.AVAILABLE && activeCalibration != null) startMotion()
+                updateNotification("Recording ride…")
             }
-            val container = (application as RoadSenseApp).container
-            if (activeConfig == RecordingConfig.FIXED_MOUNT && _stats.value.roadIntelAvailability == AvailabilityState.AVAILABLE) {
-                container.sensorFusionEngine.start(requireMotionSensors = true)
-                container.roadIntelligenceEngine.start()
-            }
-            updateNotification("Recording ride…")
         }
     }
 
     private fun stopRecording() {
         serviceScope.launch {
-            statsMutex.withLock {
-                val st = _stats.value.state
-                if (st == RecordingState.IDLE || st == RecordingState.STOPPING) return@launch
-                _stats.value = _stats.value.copy(state = RecordingState.STOPPING)
-            }
-
-            recordingJob?.cancel()
-            eventJob?.cancel()
-            timerJob?.cancel()
-            releaseAllRecordingConsumers()
-
-            val container = (application as RoadSenseApp).container
-            val s = statsMutex.withLock { _stats.value }
-            val dyn = container.sensorFusionEngine.dynamics.value
-            val road = container.roadIntelligenceEngine.summary.value
-            val existing = container.database.rideDao().getRide(currentRideId)
-
-            if (existing != null) {
-                val hasMountedDynamics = activeConfig == RecordingConfig.FIXED_MOUNT &&
-                    s.dynamicsAvailability == AvailabilityState.AVAILABLE
-                val hasRoadIntel = activeConfig == RecordingConfig.FIXED_MOUNT &&
-                    s.roadIntelAvailability == AvailabilityState.AVAILABLE
-
-                val finalRide = existing.copy(
-                    endTimeMs = System.currentTimeMillis(),
-                    lastCheckpointMs = System.currentTimeMillis(),
-                    movingDurationMs = s.movingDurationMs,
-                    stoppedDurationMs = s.stoppedDurationMs,
-                    pausedDurationMs = s.pausedDurationMs,
-                    distanceMeters = s.distanceMeters,
-                    avgSpeedKmh = s.avgSpeedKmh,
-                    maxSpeedKmh = s.maxSpeedKmh,
-                    maxLeftLeanDeg = if (hasMountedDynamics) dyn.maxLeftLeanDeg else null,
-                    maxRightLeanDeg = if (hasMountedDynamics) dyn.maxRightLeanDeg else null,
-                    peakAccelG = if (hasMountedDynamics) dyn.peakAccelG else if (activeConfig == RecordingConfig.POCKET_ENHANCED) gnssPeakAccelG else null,
-                    peakBrakingG = if (hasMountedDynamics) dyn.peakBrakingG else if (activeConfig == RecordingConfig.POCKET_ENHANCED) gnssPeakBrakingG else null,
-                    peakLateralG = if (hasMountedDynamics) dyn.peakLateralG else if (activeConfig == RecordingConfig.POCKET_ENHANCED) gnssPeakLateralG else null,
-                    instantaneousPeakAccelG = if (hasMountedDynamics) dyn.instantaneousPeakAccelG else null,
-                    instantaneousPeakBrakingG = if (hasMountedDynamics) dyn.instantaneousPeakBrakingG else null,
-                    dynamicsSource = when {
-                        hasMountedDynamics -> MeasurementSource.DERIVED_CALCULATION.name
-                        activeConfig == RecordingConfig.POCKET_ENHANCED -> MeasurementSource.GNSS_ESTIMATE.name
-                        else -> MeasurementSource.UNAVAILABLE.name
-                    },
-                    elevationGainM = s.elevationGainM,
-                    elevationLossM = s.elevationLossM,
-                    minAltM = minAltM,
-                    maxAltM = maxAltM,
-                    altitudeReferenceSystem = lastAltRefSystem.name,
-                    geoidSeparationM = lastGeoidSepM,
-                    appliedGeoidCorrectionM = lastAppliedCorrM,
-                    comfortScore = if (hasRoadIntel && road.comfortScore != null) road.comfortScore else null,
-                    potholeCount = if (hasRoadIntel) road.potholeCount else null,
-                    bumpCount = if (hasRoadIntel) road.bumpCount else null,
-                    roughDistanceM = if (hasRoadIntel) roughDistM else null,
-                    smoothDistanceM = if (hasRoadIntel) smoothDistM else null,
-                    recoveryState = "COMPLETED",
-                    isActive = false
-                )
-                val batch = synchronized(pendingPoints) {
-                    pendingPoints.toList().also { pendingPoints.clear() }
+            commandMutex.withLock {
+                statsMutex.withLock {
+                    val st = _stats.value.state
+                    if (st == RecordingState.IDLE) return@launch
+                    _stats.value = _stats.value.copy(state = RecordingState.STOPPING)
                 }
-                container.database.trackPointDao().flushPointsAndUpdateRide(
-                    points = batch,
-                    ride = finalRide,
-                    rideDao = container.database.rideDao()
-                )
-            }
 
-            statsMutex.withLock {
-                _stats.value = ActiveRideStats()
+                releaseAllRecordingConsumers()
+                try {
+                    checkpointMutex.withLock {
+                        recordingJob?.cancel()
+                        eventJob?.cancel()
+                        timerJob?.cancel()
+
+                        val container = (application as RoadSenseApp).container
+                        val s = statsMutex.withLock { _stats.value }
+                        val dyn = mountedPeaks.peaks()
+                        val road = container.roadIntelligenceEngine.summary.value
+                        val existing = container.database.rideDao().getRide(currentRideId)
+
+                        if (existing != null) {
+                            val hasMountedDynamics = activeConfig == RecordingConfig.FIXED_MOUNT &&
+                                s.dynamicsAvailability == AvailabilityState.AVAILABLE
+                            val hasRoadIntel = activeConfig == RecordingConfig.FIXED_MOUNT &&
+                                s.roadIntelAvailability == AvailabilityState.AVAILABLE
+
+                            val finalRide = existing.copy(
+                                endTimeMs = System.currentTimeMillis(),
+                                lastCheckpointMs = maxOf(System.currentTimeMillis(), existing.lastCheckpointMs + 1),
+                                movingDurationMs = s.movingDurationMs,
+                                stoppedDurationMs = s.stoppedDurationMs,
+                                pausedDurationMs = s.pausedDurationMs,
+                                distanceMeters = s.distanceMeters,
+                                avgSpeedKmh = s.avgSpeedKmh,
+                                maxSpeedKmh = s.maxSpeedKmh,
+                                maxLeftLeanDeg = if (hasMountedDynamics) dyn.leftLean else null,
+                                maxRightLeanDeg = if (hasMountedDynamics) dyn.rightLean else null,
+                                peakAccelG = if (hasMountedDynamics) dyn.acceleration else if (activeConfig == RecordingConfig.POCKET_ENHANCED) gnssPeakAccelG else null,
+                                peakBrakingG = if (hasMountedDynamics) dyn.braking else if (activeConfig == RecordingConfig.POCKET_ENHANCED) gnssPeakBrakingG else null,
+                                peakLateralG = if (hasMountedDynamics) dyn.lateral else if (activeConfig == RecordingConfig.POCKET_ENHANCED) gnssPeakLateralG else null,
+                                instantaneousPeakAccelG = if (hasMountedDynamics) dyn.instantaneousAcceleration else null,
+                                instantaneousPeakBrakingG = if (hasMountedDynamics) dyn.instantaneousBraking else null,
+                                dynamicsSource = when {
+                                    hasMountedDynamics -> MeasurementSource.DERIVED_CALCULATION.name
+                                    activeConfig == RecordingConfig.POCKET_ENHANCED -> MeasurementSource.GNSS_ESTIMATE.name
+                                    else -> MeasurementSource.UNAVAILABLE.name
+                                },
+                                elevationGainM = s.elevationGainM,
+                                elevationLossM = s.elevationLossM,
+                                minAltM = minAltM,
+                                maxAltM = maxAltM,
+                                altitudeReferenceSystem = lastAltRefSystem.name,
+                                geoidSeparationM = lastGeoidSepM,
+                                appliedGeoidCorrectionM = lastAppliedCorrM,
+                                comfortSum = road.comfortSum.takeIf { hasRoadIntel },
+                                comfortWindowCount = road.validWindowCount.takeIf { hasRoadIntel },
+                                validMountedPoints = validMountedPoints.takeIf { activeConfig == RecordingConfig.FIXED_MOUNT },
+                                unavailableMountedPoints = unavailableMountedPoints.takeIf { activeConfig == RecordingConfig.FIXED_MOUNT },
+                                comfortScore = if (hasRoadIntel && road.comfortScore != null) road.comfortScore else null,
+                                potholeCount = if (hasRoadIntel) road.potholeCount else null,
+                                bumpCount = if (hasRoadIntel) road.bumpCount else null,
+                                roughDistanceM = if (hasRoadIntel) roughDistM else null,
+                                smoothDistanceM = if (hasRoadIntel) smoothDistM else null,
+                                recoveryState = "COMPLETED",
+                                isActive = false
+                            )
+                            val batch = pendingPoints.toList()
+                            val saved = container.database.trackPointDao().flushPointsAndUpdateRide(
+                                points = batch,
+                                ride = finalRide,
+                                rideDao = container.database.rideDao(),
+                                events = pendingEvents.toList(),
+                                eventDao = container.database.roadEventDao()
+                            )
+                            if (!saved) throw android.database.SQLException("Ride was changed before completion")
+                            pendingPoints.clear()
+                            pendingEvents.clear()
+                        }
+
+                    }
+                } catch (error: android.database.SQLException) {
+                    android.util.Log.e("RideRecordingService", "Could not finish ride", error)
+                    _stats.value = _stats.value.copy(state = RecordingState.PAUSED)
+                    updateNotification("Ride save failed. Stop again to retry.")
+                    startCollectionLoops()
+                    return@launch
+                }
+                statsMutex.withLock {
+                    _stats.value = ActiveRideStats()
+                }
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
             }
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
+        }
+    }
+
+    private fun startMotion() {
+        if (motionOwned) return
+        val policy = activeCalibration ?: return
+        val container = (application as RoadSenseApp).container
+        motionOwned = true
+        container.sensorFusionEngine.setRideTracker(mountedPeaks, activeCalibration, recordingSinceNs)
+        container.sensorFusionEngine.start(CONSUMER_ID)
+        container.roadIntelligenceEngine.start(policy, recordingSinceNs, container.sensorFusionEngine::isRideMountStable)
+        if (container.sensorManager.isSensorAvailable(Sensor.TYPE_PRESSURE)) {
+            container.sensorManager.subscribe(SensorSubscriptionRequest(
+                consumerId = CONSUMER_ID, reason = "Ride elevation", sensorType = Sensor.TYPE_PRESSURE, requestedHz = 2
+            ))
+            pressureJob = serviceScope.launch {
+                container.sensorManager.samples.collect { sample ->
+                    if (sample.sensorType == Sensor.TYPE_PRESSURE && sample.timestampNs >= recordingSinceNs &&
+                        _stats.value.state == RecordingState.RECORDING
+                    ) elevationEstimator.onBarometerSample(sample.x, sample.timestampNs)
+                }
+            }
         }
     }
 
     private fun releaseAllRecordingConsumers() {
         val container = (application as RoadSenseApp).container
         container.gnssEngine.removeConsumer(CONSUMER_ID)
-        if (activeConfig == RecordingConfig.FIXED_MOUNT) {
-            container.sensorFusionEngine.stop()
-            container.roadIntelligenceEngine.stop()
-        }
+        pressureJob?.cancel()
+        pressureJob = null
+        container.sensorManager.unsubscribeAllForConsumer(CONSUMER_ID)
+        if (!motionOwned) return
+        motionOwned = false
+        container.sensorFusionEngine.setRideTracker(null, null, 0L)
+        container.sensorFusionEngine.stop(CONSUMER_ID)
+        container.roadIntelligenceEngine.stop()
     }
 
     private fun resetLocationBaselines() {
         lastLat = Double.NaN
         lastLon = Double.NaN
-        lastAlt = Double.NaN
+        lastAccuracyM = 0f
+        gnssDynamicsEstimator.reset()
+        elevationEstimator.resetBaseline()
     }
 
     private fun startCollectionLoops() {
@@ -519,7 +615,7 @@ class RideRecordingService : Service() {
 
                 notifText?.let { updateNotification(it) }
                 if (shouldCheckpoint) {
-                    flushCheckpointLocked(isPaused = false)
+                    flushCheckpointLocked()
                 }
             }
         }
@@ -528,19 +624,23 @@ class RideRecordingService : Service() {
         recordingJob = serviceScope.launch {
             container.gnssEngine.locationSamples.collect { sample ->
                 val curState = statsMutex.withLock { _stats.value.state }
-                if (curState != RecordingState.RECORDING) return@collect
+                if (curState != RecordingState.RECORDING || sample.elapsedRealtimeNanos < recordingSinceNs) return@collect
 
                 val hasMountedDynamics = activeConfig == RecordingConfig.FIXED_MOUNT &&
                     _stats.value.dynamicsAvailability == AvailabilityState.AVAILABLE
                 val hasRoadIntel = activeConfig == RecordingConfig.FIXED_MOUNT &&
                     _stats.value.roadIntelAvailability == AvailabilityState.AVAILABLE
 
-                val dyn = if (hasMountedDynamics) container.sensorFusionEngine.dynamics.value else null
+                val dyn = if (hasMountedDynamics) container.sensorFusionEngine.rideDynamics(sample.elapsedRealtimeNanos) else null
+                val mountedAvailable = (dyn?.verticalG != null && dyn.longitudinalG != null)
+                    .takeIf { activeConfig == RecordingConfig.FIXED_MOUNT }
+                if (mountedAvailable == true) validMountedPoints++
+                if (mountedAvailable == false) unavailableMountedPoints++
                 val gnssDyn = if (activeConfig == RecordingConfig.POCKET_ENHANCED) {
                     gnssDynamicsEstimator.update(sample, isTwoWheelerActive)?.also { gd ->
                         if (gd.longitudinalG > (gnssPeakAccelG ?: 0f)) gnssPeakAccelG = gd.longitudinalG
                         if (-gd.longitudinalG > (gnssPeakBrakingG ?: 0f)) gnssPeakBrakingG = -gd.longitudinalG
-                        if (kotlin.math.abs(gd.lateralG) > (gnssPeakLateralG ?: 0f)) gnssPeakLateralG = kotlin.math.abs(gd.lateralG)
+                        gd.lateralG?.let { gnssPeakLateralG = maxOf(gnssPeakLateralG ?: 0f, kotlin.math.abs(it)) }
                     }
                 } else null
                 val road = if (hasRoadIntel) container.roadIntelligenceEngine.summary.value else null
@@ -555,7 +655,9 @@ class RideRecordingService : Service() {
 
                     if (!lastLat.isNaN() && sample.horizontalAccuracyM < 35f) {
                         val d = haversineMeters(lastLat, lastLon, sample.latitude, sample.longitude)
-                        if (d in 1.0..250.0) {
+                        val moving = sample.hasSpeed && sample.speedMs >= maxOf(0.8f, sample.speedAccuracyMps ?: 0f)
+                        val noiseFloor = if (moving) 1.0 else maxOf(5.0, (lastAccuracyM + sample.horizontalAccuracyM).toDouble())
+                        if (d in noiseFloor..250.0) {
                             segDist = d
                             newDist += d
                             if (hasRoadIntel && road != null) {
@@ -568,12 +670,17 @@ class RideRecordingService : Service() {
                     if (sample.horizontalAccuracyM < 35f) {
                         lastLat = sample.latitude
                         lastLon = sample.longitude
+                        lastAccuracyM = sample.horizontalAccuracyM
                     }
 
                     if (sample.altitudeM != null && (sample.verticalAccuracyM == null || sample.verticalAccuracyM < 35f)) {
+                        if (lastAltRefSystem != sample.altitudeReferenceSystem) {
+                            minAltM = null
+                            maxAltM = null
+                        }
                         lastAltRefSystem = sample.altitudeReferenceSystem
-                        if (sample.geoidSeparationM != null) lastGeoidSepM = sample.geoidSeparationM
-                        if (sample.appliedGeoidCorrectionM != null) lastAppliedCorrM = sample.appliedGeoidCorrectionM
+                        lastGeoidSepM = sample.geoidSeparationM
+                        lastAppliedCorrM = sample.appliedGeoidCorrectionM
                     }
 
                     val est = elevationEstimator.onGnssSample(
@@ -582,18 +689,21 @@ class RideRecordingService : Service() {
                         horizontalAccuracyM = sample.horizontalAccuracyM,
                         speedMs = sample.speedMs,
                         segmentDistM = segDist,
-                        tsNs = sample.elapsedRealtimeNanos
+                        tsNs = sample.elapsedRealtimeNanos,
+                        altitudeReference = sample.altitudeReferenceSystem
                     )
                     elevEstimate = est
                     if (est.filteredElevationM != null) {
-                        minAltM = est.minElevationM
-                        maxAltM = est.maxElevationM
+                        val altitude = est.filteredElevationM.toFloat()
+                        minAltM = minAltM?.let { minOf(it, altitude) } ?: altitude
+                        maxAltM = maxAltM?.let { maxOf(it, altitude) } ?: altitude
                         gain = est.elevationGainM
                         loss = est.elevationLossM
                     }
 
                     _stats.value = cur.copy(
                         distanceMeters = newDist,
+                        maxSpeedKmh = if (sample.hasSpeed) maxOf(cur.maxSpeedKmh, sample.speedMs * 3.6f) else cur.maxSpeedKmh,
                         elevationGainM = gain,
                         elevationLossM = loss
                     )
@@ -623,14 +733,19 @@ class RideRecordingService : Service() {
                             filteredElevationM = elevEstimate?.filteredElevationM ?: sample.altitudeM,
                             altitudeSource = sample.altitudeSource.name,
                             altitudeReferenceSystem = sample.altitudeReferenceSystem.name,
-                            roadGradientPct = elevEstimate?.roadGradientPct ?: dyn?.roadGradientPct,
+                            roadGradientPct = elevEstimate?.roadGradientPct,
                             speedMs = sample.speedMs,
                             speedAccuracyMps = sample.speedAccuracyMps,
+                            speedMeasured = sample.hasSpeed,
                             bearingDeg = sample.bearingDeg,
                             bearingAccuracyDeg = sample.bearingAccuracyDeg,
+                            bearingMeasured = sample.hasBearing,
+                            mountedDynamicsAvailable = mountedAvailable,
                             accuracyM = sample.horizontalAccuracyM,
-                            leanAngleDeg = if (hasMountedDynamics) dyn?.leanAngleDeg else gnssDyn?.idealizedCornerLeanDeg,
+                            leanAngleDeg = dyn?.leanAngleDeg,
+                            idealizedGnssLeanDeg = gnssDyn?.idealizedCornerLeanDeg,
                             leanConfidence = if (hasMountedDynamics) (dyn?.leanConfidence?.name ?: "UNAVAILABLE") else if (gnssDyn?.idealizedCornerLeanDeg != null) "IDEALIZED_GNSS" else "UNAVAILABLE",
+                            accelerationSource = if (gnssDyn != null) MeasurementSource.GNSS_ESTIMATE.name else dyn?.gForceSource?.name,
                             accelLongG = if (hasMountedDynamics) dyn?.longitudinalG else gnssDyn?.longitudinalG,
                             accelLatG = if (hasMountedDynamics) dyn?.lateralG else gnssDyn?.lateralG,
                             accelVertG = if (hasMountedDynamics) dyn?.verticalG else null,
@@ -642,7 +757,7 @@ class RideRecordingService : Service() {
                     pendingPoints.size >= FLUSH_BATCH_SIZE
                 }
                 if (shouldFlush) {
-                    flushCheckpointLocked(isPaused = false)
+                    flushCheckpointLocked()
                 }
             }
         }
@@ -654,7 +769,7 @@ class RideRecordingService : Service() {
                 if (cur.state != RecordingState.RECORDING || cur.roadIntelAvailability != AvailabilityState.AVAILABLE) {
                     return@collect
                 }
-                container.database.roadEventDao().insertEvent(
+                pendingEvents.add(
                     RoadEventEntity(
                         rideId = currentRideId,
                         timestampMs = ev.timestampMs,
@@ -672,15 +787,19 @@ class RideRecordingService : Service() {
         }
     }
 
-    private suspend fun flushCheckpointLocked(isPaused: Boolean) {
+    private suspend fun flushCheckpointLocked() = checkpointMutex.withLock {
         val container = (application as RoadSenseApp).container
-        val batch = synchronized(pendingPoints) {
-            pendingPoints.toList().also { pendingPoints.clear() }
-        }
-        val existing = container.database.rideDao().getRide(currentRideId) ?: return
-        val s = statsMutex.withLock { _stats.value }
+        val existing = container.database.rideDao().getRide(currentRideId) ?: return@withLock
+        val s = _stats.value
+        if (s.state != RecordingState.RECORDING && s.state != RecordingState.PAUSED) return@withLock
+        val batch = pendingPoints.toList()
+        val events = pendingEvents.toList()
+        if (!existing.isActive || existing.endTimeMs > 0L) return@withLock
+        val peaks = container.sensorFusionEngine.ridePeaks() ?: mountedPeaks.peaks()
+        val road = container.roadIntelligenceEngine.summary.value
+        val hasMounted = s.dynamicsAvailability == AvailabilityState.AVAILABLE
         val checkpointRide = existing.copy(
-            lastCheckpointMs = System.currentTimeMillis(),
+            lastCheckpointMs = maxOf(System.currentTimeMillis(), existing.lastCheckpointMs + 1),
             movingDurationMs = s.movingDurationMs,
             stoppedDurationMs = s.stoppedDurationMs,
             pausedDurationMs = s.pausedDurationMs,
@@ -694,13 +813,42 @@ class RideRecordingService : Service() {
             altitudeReferenceSystem = lastAltRefSystem.name,
             geoidSeparationM = lastGeoidSepM,
             appliedGeoidCorrectionM = lastAppliedCorrM,
-            recoveryState = if (isPaused) "PAUSED" else "RECORDING"
+            peakAccelG = if (hasMounted) peaks.acceleration else gnssPeakAccelG,
+            peakBrakingG = if (hasMounted) peaks.braking else gnssPeakBrakingG,
+            peakLateralG = if (hasMounted) peaks.lateral else gnssPeakLateralG,
+            dynamicsSource = when {
+                hasMounted -> MeasurementSource.DERIVED_CALCULATION.name
+                activeConfig == RecordingConfig.POCKET_ENHANCED -> MeasurementSource.GNSS_ESTIMATE.name
+                else -> MeasurementSource.UNAVAILABLE.name
+            },
+            maxLeftLeanDeg = peaks.leftLean,
+            maxRightLeanDeg = peaks.rightLean,
+            instantaneousPeakAccelG = peaks.instantaneousAcceleration,
+            instantaneousPeakBrakingG = peaks.instantaneousBraking,
+            comfortScore = road.comfortScore.takeIf { hasMounted },
+            comfortSum = road.comfortSum.takeIf { hasMounted },
+            validMountedPoints = validMountedPoints.takeIf { activeConfig == RecordingConfig.FIXED_MOUNT },
+            unavailableMountedPoints = unavailableMountedPoints.takeIf { activeConfig == RecordingConfig.FIXED_MOUNT },
+            comfortWindowCount = road.validWindowCount.takeIf { hasMounted },
+            potholeCount = road.potholeCount.takeIf { hasMounted },
+            bumpCount = road.bumpCount.takeIf { hasMounted },
+            roughDistanceM = roughDistM.takeIf { hasMounted },
+            smoothDistanceM = smoothDistM.takeIf { hasMounted },
+            recoveryState = if (s.state == RecordingState.PAUSED) "PAUSED" else "RECORDING"
         )
-        container.database.trackPointDao().flushPointsAndUpdateRide(
-            points = batch,
-            ride = checkpointRide,
-            rideDao = container.database.rideDao()
-        )
+        withContext(NonCancellable) {
+            try {
+                val saved = container.database.trackPointDao().flushPointsAndUpdateRide(
+                    batch, checkpointRide, container.database.rideDao(), events, container.database.roadEventDao()
+                )
+                if (saved) {
+                    pendingPoints.subList(0, batch.size).clear()
+                    pendingEvents.subList(0, events.size).clear()
+                }
+            } catch (error: android.database.SQLException) {
+                android.util.Log.e("RideRecordingService", "Could not persist ride checkpoint", error)
+            }
+        }
     }
 
     private fun createNotificationChannel() {

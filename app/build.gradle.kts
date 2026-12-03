@@ -17,8 +17,8 @@ android {
         applicationId = "com.roadsense.app"
         minSdk = 29
         targetSdk = 36
-        versionCode = 2
-        versionName = "1.1.0"
+        versionCode = 3
+        versionName = "1.1.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -58,7 +58,7 @@ android {
 dependencies {
     implementation(libs.androidx.core.ktx)
     // Optional for API 29-33 offline geoid fallback (requires online Maven sync from dl.google.com):
-    // implementation(libs.androidx.core.location.altitude)
+    implementation(libs.androidx.core.location.altitude)
     implementation(libs.androidx.activity.compose)
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.compose.ui)
@@ -86,5 +86,6 @@ dependencies {
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)
     androidTestImplementation(libs.androidx.junit)
+    androidTestImplementation(libs.androidx.test.runner)
     debugImplementation(libs.androidx.compose.ui.tooling)
 }

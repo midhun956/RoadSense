@@ -44,6 +44,7 @@ data class DetectedRoadEvent(
 data class RoadIntelligenceSummary(
     val currentSurface: RoadSurfaceQuality = RoadSurfaceQuality.UNKNOWN,
     val comfortScore: Int? = null,
+    val comfortSum: Double = 0.0,
     val comfortAvailability: AvailabilityState = AvailabilityState.INSUFFICIENT_DATA,
     val potholeCount: Int = 0,
     val bumpCount: Int = 0,
@@ -109,12 +110,21 @@ class RoadIntelligenceEngine(
     private var comfortSum = 0.0
     private var currentRmsG = 0.05f
 
+    private var recordingCalibration: MountingCalibration? = null
+    private var recordingSinceNs = 0L
+    private var mountStable: (() -> Boolean)? = null
+
+    @Synchronized
     fun updateCalibration(cal: MountingCalibration) {
         calibration = cal
         qDevToVeh = Quaternion(cal.qx, cal.qy, cal.qz, cal.qw).normalized()
     }
 
-    fun start() {
+    @Synchronized
+    fun start(policy: MountingCalibration, startNs: Long, isMountStable: () -> Boolean) {
+        mountStable = isMountStable
+        recordingCalibration = policy
+        recordingSinceNs = startNs
         if (sensorJob != null) return
         sensorManager.subscribe(
             SensorSubscriptionRequest(
@@ -141,7 +151,20 @@ class RoadIntelligenceEngine(
         }
     }
 
+    @Synchronized
     fun stop() {
+        recordingCalibration = null
+        mountStable = null
+        highPassVert.reset()
+        lowPassVert.reset()
+        lowPassLong.reset()
+        lastTsNs = 0L
+        windowStartNs = 0L
+        windowSumSq = 0.0
+        windowSampleCount = 0
+        capturingImpact = false
+        synchronized(gnssHistory) { gnssHistory.clear() }
+
         sensorManager.unsubscribeAllForConsumer(CONSUMER_ID)
         sensorJob?.cancel()
         sensorJob = null
@@ -149,6 +172,7 @@ class RoadIntelligenceEngine(
         gnssJob = null
     }
 
+    @Synchronized
     fun resetSession() {
         windowStartNs = 0L
         windowSumSq = 0.0
@@ -161,13 +185,35 @@ class RoadIntelligenceEngine(
         _summary.value = RoadIntelligenceSummary()
     }
 
+    @Synchronized
+    fun restoreSession(sum: Double?, windows: Int?, potholes: Int?, bumps: Int?) {
+        resetSession()
+        comfortSum = sum ?: 0.0
+        totalWindows = windows ?: 0
+        _summary.value = RoadIntelligenceSummary(
+            comfortScore = if (totalWindows >= MIN_WINDOWS_FOR_COMFORT) (comfortSum / totalWindows).toInt() else null,
+            comfortSum = comfortSum,
+            validWindowCount = totalWindows,
+            potholeCount = potholes ?: 0,
+            bumpCount = bumps ?: 0
+        )
+    }
+
+    @Synchronized
     private fun processAccel(sample: SensorSample) {
+        if (recordingCalibration != calibration || sample.timestampNs < recordingSinceNs || mountStable?.invoke() != true) {
+            windowStartNs = 0L
+            windowSumSq = 0.0
+            windowSampleCount = 0
+            capturingImpact = false
+            return
+        }
         val dt = if (lastTsNs > 0L) (sample.timestampNs - lastTsNs) / 1_000_000_000f else 0.02f
         lastTsNs = sample.timestampNs
         if (dt <= 0f || dt > 0.5f) return
 
         val gnss = gnssEngine.gnssState.value
-        if (!gnss.hasPosition || gnss.speedMs < 2.8f || !calibration.isFixedMount || !calibration.isCalibrated) {
+        if (!gnss.hasPosition || !gnss.hasSpeed || gnss.freshness != com.roadsense.app.core.model.GnssFreshness.FRESH || gnss.speedMs < 2.8f || !calibration.isFixedMount || !calibration.isCalibrated) {
             return
         }
 
@@ -273,6 +319,7 @@ class RoadIntelligenceEngine(
                 currentSurface = surface,
                 comfortScore = avgComfort,
                 comfortAvailability = if (hasEnoughCoverage) AvailabilityState.ESTIMATED else AvailabilityState.INSUFFICIENT_DATA,
+                comfortSum = comfortSum,
                 validWindowCount = totalWindows
             )
         }

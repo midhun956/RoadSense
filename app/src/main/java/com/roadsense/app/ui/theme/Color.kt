@@ -13,8 +13,9 @@ object RoadSenseColors {
 
     // AMOLED
     val BackgroundAmoled = Color(0xFF000000)
-    val SurfaceAmoled = Color(0xFF090C10)
-    val BorderAmoled = Color(0xFF1E2430)
+    val SurfaceAmoled = Color(0xFF0C0C0C)
+    val SurfaceElevatedAmoled = Color(0xFF161616)
+    val BorderAmoled = Color(0xFF282828)
 
     // Daylight (High-Contrast Sunlight)
     val BackgroundDaylight = Color(0xFFF1F5F9)

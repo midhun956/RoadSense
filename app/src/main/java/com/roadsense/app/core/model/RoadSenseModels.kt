@@ -28,13 +28,6 @@ enum class PowerProfile {
     MAXIMUM_PRECISION
 }
 
-enum class AppThemeMode {
-    DARK,
-    DAYLIGHT,
-    AMOLED,
-    AUTO
-}
-
 enum class UnitSystem {
     METRIC,
     IMPERIAL
@@ -166,7 +159,7 @@ data class AltitudeMeasurement(
         get() = mslAltitudeM ?: ellipsoidalAltitudeM
 
     val primaryVerticalAccuracyM: Float?
-        get() = mslVerticalAccuracyM ?: ellipsoidalVerticalAccuracyM
+        get() = if (mslAltitudeM != null) mslVerticalAccuracyM else ellipsoidalVerticalAccuracyM
 }
 
 enum class RecordingState {
@@ -212,6 +205,7 @@ data class GnssState(
     val mslAltitudeM: Double? = null,
     val geoidSeparationM: Double? = null,
     val appliedGeoidCorrectionM: Double? = null,
+    val ellipsoidalVerticalAccuracyM: Float? = null,
     val verticalAccuracyM: Float? = null,
     val mslVerticalAccuracyM: Float? = null,
     val altitudeSource: MeasurementSource = MeasurementSource.UNAVAILABLE,

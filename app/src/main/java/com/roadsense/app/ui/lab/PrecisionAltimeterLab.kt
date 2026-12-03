@@ -10,6 +10,7 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -31,6 +32,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -99,14 +101,24 @@ fun PrecisionAltimeterLabView(
     val unitLabel = if (isImperial) "ft" else "m"
     val factor = if (isImperial) 3.28084 else 1.0
 
+    val estimator = remember { com.roadsense.app.core.altitude.ElevationAndGradientEstimator() }
     val hasBarometer = remember { container.sensorManager.isSensorAvailable(Sensor.TYPE_PRESSURE) }
     var pressureHpa by remember { mutableStateOf<Float?>(null) }
     var baroAltM by remember { mutableStateOf<Double?>(null) }
 
+    val lifecycle by androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle.currentStateFlow.collectAsState()
+    val visible = lifecycle.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)
+    var pressureTimestamp by remember { mutableLongStateOf(0L) }
+    LaunchedEffect(pressureTimestamp, visible) {
+        if (visible && pressureTimestamp > 0L) kotlinx.coroutines.delay(5_000L)
+        pressureHpa = null
+        baroAltM = null
+    }
+
     // Subscribe to GNSS + optional barometer ONLY while Precision Altimeter is active
-    DisposableEffect(Unit) {
-        container.gnssEngine.addConsumer(LAB_ALTIMETER_CONSUMER_ID)
-        if (hasBarometer) {
+    DisposableEffect(visible) {
+        if (visible) container.gnssEngine.addConsumer(LAB_ALTIMETER_CONSUMER_ID)
+        if (visible && hasBarometer) {
             container.sensorManager.subscribe(
                 SensorSubscriptionRequest(
                     consumerId = LAB_ALTIMETER_CONSUMER_ID,
@@ -123,10 +135,12 @@ fun PrecisionAltimeterLabView(
         }
     }
 
-    LaunchedEffect(hasBarometer) {
-        if (!hasBarometer) return@LaunchedEffect
+    LaunchedEffect(hasBarometer, visible) {
+        if (!hasBarometer || !visible) return@LaunchedEffect
         container.sensorManager.samples.collect { sample ->
             if (sample.sensorType == Sensor.TYPE_PRESSURE && sample.x > 300f && sample.x < 1200f) {
+                pressureTimestamp = sample.timestampNs
+                estimator.onBarometerSample(sample.x, sample.timestampNs)
                 pressureHpa = sample.x
                 // Standard ICAO atmosphere ISA formula (1013.25 hPa sea-level baseline)
                 baroAltM = 44330.0 * (1.0 - (sample.x / 1013.25).pow(0.19029495))
@@ -142,8 +156,6 @@ fun PrecisionAltimeterLabView(
     var sessionMaxM by remember { mutableStateOf<Double?>(null) }
     var sessionAscentM by remember { mutableDoubleStateOf(0.0) }
     var sessionDescentM by remember { mutableDoubleStateOf(0.0) }
-    var lastStableElevM by remember { mutableStateOf<Double?>(null) }
-    var lastSampleMonoMs by remember { mutableLongStateOf(0L) }
     var verticalSpeedMs by remember { mutableStateOf<Float?>(null) }
     var filteredElevM by remember { mutableStateOf<Double?>(null) }
     var showRawOverlay by remember { mutableStateOf(true) }
@@ -151,71 +163,55 @@ fun PrecisionAltimeterLabView(
     var showSchematicInfo by remember { mutableStateOf(false) }
     var showDiagnostics by remember { mutableStateOf(false) }
 
-    // Update bounded elevation history & session metrics on each GNSS fix
-    LaunchedEffect(gnss.elapsedRealtimeNanos, gnss.freshness) {
-        val nowMono = SystemClock.elapsedRealtime()
-        val elapsedSec = (nowMono - sessionStartMonoMs) / 1000f
-        val isFreshValid = gnss.freshness == GnssFreshness.FRESH &&
-            gnss.altitudeM != null &&
-            (gnss.verticalAccuracyM == null || gnss.verticalAccuracyM < 45f)
+    val fresh = gnss.freshness == GnssFreshness.FRESH
+    val selectedReference = if (settings.preferredAltitudeReference == AltitudeReferenceSystem.WGS84_ELLIPSOID) {
+        AltitudeReferenceSystem.WGS84_ELLIPSOID
+    } else gnss.altitudeReferenceSystem
+    val rawAltitude = if (selectedReference == AltitudeReferenceSystem.WGS84_ELLIPSOID) gnss.ellipsoidalAltitudeM else gnss.mslAltitudeM
+    val selectedAccuracy = if (selectedReference == AltitudeReferenceSystem.MSL_ORTHOMETRIC) {
+        gnss.mslVerticalAccuracyM
+    } else gnss.ellipsoidalVerticalAccuracyM
+    var previousReference by remember { mutableStateOf<AltitudeReferenceSystem?>(null) }
+    var lastAltitudeTimestamp by remember { mutableLongStateOf(0L) }
 
-        if (isFreshValid) {
-            val rawM = gnss.altitudeM!!
-            val prevFiltered = filteredElevM
-            val newFiltered = if (prevFiltered == null) rawM else prevFiltered * 0.72 + rawM * 0.28
-            filteredElevM = newFiltered
-
-            if (lastSampleMonoMs > 0L && prevFiltered != null) {
-                val dtSec = ((nowMono - lastSampleMonoMs) / 1000f).coerceAtLeast(0.2f)
-                verticalSpeedMs = ((newFiltered - prevFiltered) / dtSec).toFloat()
-            }
-            lastSampleMonoMs = nowMono
-
-            sessionMinM = sessionMinM?.let { minOf(it, newFiltered) } ?: newFiltered
-            sessionMaxM = sessionMaxM?.let { maxOf(it, newFiltered) } ?: newFiltered
-
-            val prevStable = lastStableElevM
-            if (prevStable == null) {
-                lastStableElevM = newFiltered
-            } else {
-                val delta = newFiltered - prevStable
-                val threshold = maxOf(2.0, ((gnss.verticalAccuracyM ?: 6f) * 0.4))
-                if (delta > threshold) {
-                    sessionAscentM += delta
-                    lastStableElevM = newFiltered
-                } else if (delta < -threshold) {
-                    sessionDescentM += -delta
-                    lastStableElevM = newFiltered
-                }
-            }
-
-            if (history.size >= MAX_HISTORY_SAMPLES) history.removeAt(0)
-            history.add(
-                ElevationHistoryPoint(
-                    elapsedSec = elapsedSec,
-                    rawAltM = rawM.toFloat(),
-                    filteredAltM = newFiltered.toFloat(),
-                    isValid = true
-                )
-            )
-        } else if (gnss.freshness == GnssFreshness.STALE || gnss.freshness == GnssFreshness.LOST) {
+    LaunchedEffect(gnss.elapsedRealtimeNanos, gnss.freshness, rawAltitude, selectedReference) {
+        val elapsedSec = (SystemClock.elapsedRealtime() - sessionStartMonoMs) / 1000f
+        if (!fresh || rawAltitude == null) {
+            filteredElevM = null
             verticalSpeedMs = null
-            if (history.isNotEmpty() && history.last().isValid) {
+            if (!fresh && history.lastOrNull()?.isValid == true) {
                 if (history.size >= MAX_HISTORY_SAMPLES) history.removeAt(0)
                 history.add(ElevationHistoryPoint(elapsedSec, null, null, isValid = false))
             }
+            return@LaunchedEffect
         }
+        if (previousReference != selectedReference) {
+            relativeRefM = null
+            history.clear()
+            cursorIndex = -1
+            lastAltitudeTimestamp = 0L
+            previousReference = selectedReference
+        }
+        if (gnss.elapsedRealtimeNanos <= lastAltitudeTimestamp) return@LaunchedEffect
+        lastAltitudeTimestamp = gnss.elapsedRealtimeNanos
+        val estimate = estimator.onGnssSample(
+            rawAltitude, selectedAccuracy, gnss.accuracyM,
+            gnss.speedMs.takeIf { gnss.hasSpeed } ?: 0f, 0.0, gnss.elapsedRealtimeNanos, selectedReference
+        )
+        filteredElevM = estimate.filteredElevationM
+        verticalSpeedMs = estimate.verticalSpeedMs
+        sessionMinM = estimate.minElevationM?.toDouble()
+        sessionMaxM = estimate.maxElevationM?.toDouble()
+        sessionAscentM = estimate.elevationGainM.toDouble()
+        sessionDescentM = estimate.elevationLossM.toDouble()
+        if (history.size >= MAX_HISTORY_SAMPLES) history.removeAt(0)
+        history.add(ElevationHistoryPoint(elapsedSec, rawAltitude.toFloat(), filteredElevM?.toFloat(), filteredElevM != null))
     }
 
-    val activeAltM: Double? = when (settings.preferredAltitudeReference) {
-        AltitudeReferenceSystem.MSL_ORTHOMETRIC -> gnss.mslAltitudeM ?: gnss.altitudeM
-        AltitudeReferenceSystem.WGS84_ELLIPSOID -> gnss.ellipsoidalAltitudeM
-        AltitudeReferenceSystem.RELATIVE -> {
-            val cur = filteredElevM ?: gnss.altitudeM
-            if (cur != null && relativeRefM != null) cur - relativeRefM!! else null
-        }
-        AltitudeReferenceSystem.LEGACY_UNKNOWN -> gnss.altitudeM
-    }
+    val activeAltM = if (!fresh || rawAltitude == null) null
+        else if (settings.preferredAltitudeReference == AltitudeReferenceSystem.RELATIVE) {
+            relativeRefM?.takeIf { previousReference == selectedReference }?.let { reference -> filteredElevM?.minus(reference) }
+        } else filteredElevM.takeIf { previousReference == selectedReference }
 
     val primaryBadge = when {
         activeAltM == null -> "UNAVAILABLE"
@@ -300,7 +296,7 @@ fun PrecisionAltimeterLabView(
 
                 Text(text = primarySubtext, style = MaterialTheme.typography.bodySmall, color = palette.textSecondary)
 
-                val accM = gnss.mslVerticalAccuracyM ?: gnss.verticalAccuracyM
+                val accM = selectedAccuracy
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween
@@ -328,12 +324,12 @@ fun PrecisionAltimeterLabView(
         ) {
             Button(
                 onClick = {
-                    val valid = filteredElevM ?: gnss.altitudeM
+                    val valid = filteredElevM.takeIf { fresh && rawAltitude != null && selectedReference == previousReference }
                     if (valid != null && gnss.freshness == GnssFreshness.FRESH) {
                         relativeRefM = valid
                     }
                 },
-                enabled = (filteredElevM ?: gnss.altitudeM) != null && gnss.freshness == GnssFreshness.FRESH,
+                enabled = (filteredElevM.takeIf { fresh && rawAltitude != null && selectedReference == previousReference }) != null && gnss.freshness == GnssFreshness.FRESH,
                 modifier = Modifier.weight(1f),
                 colors = ButtonDefaults.buttonColors(containerColor = palette.accent, contentColor = Color.Black)
             ) {
@@ -381,14 +377,14 @@ fun PrecisionAltimeterLabView(
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             TelemetryCard(
                 label = "Vertical Accuracy",
-                value = (gnss.mslVerticalAccuracyM ?: gnss.verticalAccuracyM)?.let {
+                value = (selectedAccuracy)?.let {
                     String.format(Locale.US, "±%.1f %s", it * factor, unitLabel)
                 } ?: "—",
-                subtitle = if (gnss.mslVerticalAccuracyM != null) "MSL 68% CI" else if (gnss.verticalAccuracyM != null) "Ellipsoid 68% CI" else "Unavailable",
+                subtitle = if (selectedAccuracy == null) "Unavailable" else if (selectedReference == AltitudeReferenceSystem.MSL_ORTHOMETRIC) "MSL 68% CI" else "Ellipsoid 68% CI",
                 modifier = Modifier.weight(1f)
             )
             TelemetryCard(
-                label = "Barometric Alt",
+                label = "Raw Pressure Altitude",
                 value = if (hasBarometer) {
                     baroAltM?.let { String.format(Locale.US, "%.1f %s", it * factor, unitLabel) } ?: "—"
                 } else "—",
@@ -434,8 +430,8 @@ fun PrecisionAltimeterLabView(
             )
         }
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            val relDelta = if (relativeRefM != null && (filteredElevM ?: gnss.altitudeM) != null) {
-                (filteredElevM ?: gnss.altitudeM)!! - relativeRefM!!
+            val relDelta = if (relativeRefM != null && (filteredElevM.takeIf { fresh && rawAltitude != null && selectedReference == previousReference }) != null) {
+                (filteredElevM.takeIf { fresh && rawAltitude != null && selectedReference == previousReference })!! - relativeRefM!!
             } else null
             TelemetryCard(
                 label = "Relative Change",
@@ -500,7 +496,7 @@ fun PrecisionAltimeterLabView(
                     DiagRow("Local Geoid Sep.", gnss.geoidSeparationM?.let { String.format(Locale.US, "%+.2f m", it) } ?: "Unavailable")
                     DiagRow("Conversion Status", gnss.altitudeConversionStatus.name)
                     DiagRow("Geographic Coverage", "Worldwide offline (bundled geoid tiles)")
-                    DiagRow("Offline Availability", "Yes (no network required)")
+                    DiagRow("Conversion", gnss.geoidModelName ?: gnss.altitudeConversionStatus.name)
                     DiagRow("GNSS Vert. Accuracy", gnss.verticalAccuracyM?.let { String.format(Locale.US, "±%.2f m", it) } ?: "Unavailable")
                     DiagRow("MSL Alt. Accuracy", gnss.mslVerticalAccuracyM?.let { String.format(Locale.US, "±%.2f m", it) } ?: "Unavailable")
                     DiagRow("Sample Age", "${gnss.sampleAgeMs} ms")
@@ -542,10 +538,10 @@ private fun AltitudeReferenceSchematicCard(
     val palette = LocalRoadSensePalette.current
     RoadSenseCard(modifier = Modifier.fillMaxWidth()) {
         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
             ) {
                 Text("ALTITUDE REFERENCE SCHEMATIC", style = MaterialTheme.typography.labelSmall, color = palette.accent)
                 Text("Not surrounding terrain", style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)
@@ -562,16 +558,14 @@ private fun AltitudeReferenceSchematicCard(
                     val w = size.width
                     val h = size.height
                     val sep = geoidSepM ?: 0.0
-                    // Reference ellipsoid (Blue)
-                    val ellipY = if (sep < 0) h * 0.48f else if (sep > 0) h * 0.72f else h * 0.60f
-                    // Geoid surface (Green): below ellipsoid when N < 0, above when N > 0
-                    val geoidY = if (sep < 0) h * 0.74f else if (sep > 0) h * 0.48f else h * 0.60f
-                    // Device position (Orange): above geoid when H >= 0
-                    val phoneY = when {
-                        mslM == null && ellipsoidalM == null -> h * 0.25f
-                        (mslM ?: ellipsoidalM ?: 0.0) >= 0.0 -> minOf(ellipY, geoidY) - h * 0.22f
-                        else -> maxOf(ellipY, geoidY) + h * 0.14f
-                    }.coerceIn(12f, h - 12f)
+                    val phoneHeight = ellipsoidalM ?: mslM?.plus(sep)
+                    val low = minOf(0.0, sep, phoneHeight ?: 0.0)
+                    val high = maxOf(0.0, sep, phoneHeight ?: 0.0)
+                    val margin = maxOf(1.0, (high - low) * 0.25)
+                    fun y(heightM: Double): Float = (h * (high + margin - heightM) / (high - low + 2 * margin)).toFloat()
+                    val ellipY = y(0.0)
+                    val geoidY = y(sep)
+                    val phoneY = phoneHeight?.let(::y)
 
                     val blue = Color(0xFF4FC3F7)
                     val green = Color(0xFF66BB6A)
@@ -602,21 +596,27 @@ private fun AltitudeReferenceSchematicCard(
 
                     // Vertical separation & height indicators at center
                     val cx = w * 0.5f
-                    drawLine(
-                        color = muted,
-                        start = Offset(cx, phoneY),
-                        end = Offset(cx, maxOf(ellipY, geoidY)),
-                        strokeWidth = 2f
-                    )
-                    // Phone marker
-                    drawCircle(color = orange, radius = 9f, center = Offset(cx, phoneY))
+                    if (phoneY != null) {
+                        drawLine(
+                            color = muted,
+                            start = Offset(cx, phoneY),
+                            end = Offset(cx, geoidY),
+                            strokeWidth = 2f
+                        )
+                        // Phone marker
+                        drawCircle(color = orange, radius = 9f, center = Offset(cx, phoneY))
+                    }
                 }
             }
 
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text("● Blue: WGS84 Ellipsoid", style = MaterialTheme.typography.labelSmall, color = Color(0xFF4FC3F7))
-                Text("● Green: Geoid (MSL)", style = MaterialTheme.typography.labelSmall, color = Color(0xFF66BB6A))
-                Text("● Orange: Device", style = MaterialTheme.typography.labelSmall, color = palette.accent)
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Text("● WGS84 Ellipsoid", style = MaterialTheme.typography.labelSmall, color = Color(0xFF4FC3F7))
+                Text("● Geoid (MSL)", style = MaterialTheme.typography.labelSmall, color = Color(0xFF66BB6A))
+                Text("● Device", style = MaterialTheme.typography.labelSmall, color = palette.accent)
             }
 
             Row(

@@ -64,6 +64,9 @@ class CentralizedSensorManager(
     private val activeStatuses = MutableStateFlow<Map<Int, ActiveSensorStatus>>(emptyMap())
     val activeSensorStatuses: StateFlow<Map<Int, ActiveSensorStatus>> = activeStatuses.asStateFlow()
 
+    private val droppedSamples = java.util.concurrent.atomic.AtomicLong()
+    val droppedSampleCount: Long get() = droppedSamples.get()
+
     private val _samples = MutableSharedFlow<SensorSample>(extraBufferCapacity = 256)
     val samples: SharedFlow<SensorSample> = _samples.asSharedFlow()
 
@@ -203,7 +206,7 @@ class CentralizedSensorManager(
             }
 
             val v = event.values
-            _samples.tryEmit(
+            if (!_samples.tryEmit(
                 SensorSample(
                     sensorType = sensorType,
                     timestampNs = ts,
@@ -213,7 +216,7 @@ class CentralizedSensorManager(
                     z = v.getOrElse(2) { 0f },
                     w = v.getOrElse(3) { 0f }
                 )
-            )
+            )) droppedSamples.incrementAndGet()
         }
 
         override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {

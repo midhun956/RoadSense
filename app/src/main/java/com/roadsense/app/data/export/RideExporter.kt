@@ -30,10 +30,12 @@ private data class ExportTrackPoint(
     val altitudeSource: String = "LEGACY_UNKNOWN",
     val altitudeReferenceSystem: String = "LEGACY_UNKNOWN",
     val roadGradientPct: Float? = null,
-    val speedMs: Float,
-    val bearingDeg: Float,
+    val speedMs: Float?,
+    val bearingDeg: Float?,
     val accuracyM: Float,
     val leanAngleDeg: Float? = null,
+    val idealizedGnssLeanDeg: Float? = null,
+    val accelerationSource: String? = null,
     val leanConfidence: String,
     val accelLongG: Float? = null,
     val accelLatG: Float? = null,
@@ -106,7 +108,7 @@ object RideExporter {
             w.appendLine("  <metadata><name>${escapeXml(ride.name)}</name></metadata>")
             w.appendLine("  <trk>")
             w.appendLine("    <name>${escapeXml(ride.name)}</name>")
-            w.appendLine("    <desc>Altitude reference: ${escapeXml(ride.altitudeReferenceSystem)}</desc>")
+            w.appendLine("    <desc>Elevation values use mean sea level</desc>")
 
             // Separate <trkseg> per recording segment so pauses/interruptions are never connected artificially
             val grouped = points.groupBy { it.segmentIndex }.toSortedMap()
@@ -115,7 +117,9 @@ object RideExporter {
                 w.appendLine("    <trkseg>")
                 for (pt in segPoints) {
                     w.appendLine("""      <trkpt lat="${pt.lat}" lon="${pt.lon}">""")
-                    val ele = pt.filteredElevationM ?: pt.mslAltitudeM ?: pt.altitudeM
+                    val ele = if (pt.altitudeReferenceSystem == "MSL_ORTHOMETRIC") {
+                        pt.filteredElevationM ?: pt.mslAltitudeM ?: pt.altitudeM
+                    } else pt.mslAltitudeM
                     ele?.let { alt ->
                         w.appendLine("        <ele>${String.format(Locale.US, "%.1f", alt)}</ele>")
                     }
@@ -136,7 +140,7 @@ object RideExporter {
                 "segment_index,timestamp_ms,elapsed_realtime_ns,lat,lon,alt_m,ellipsoidal_alt_m,msl_alt_m," +
                     "geoid_sep_m,applied_corr_m,filtered_elev_m,vert_acc_m,msl_acc_m,alt_source,alt_ref_system,road_grad_pct," +
                     "speed_ms,speed_acc_mps,bearing_deg,bearing_acc_deg,accuracy_m," +
-                    "lean_deg,lean_conf,long_g,lat_g,vert_g,road_quality,measurement_source,dead_reckoned"
+                    "lean_deg,idealized_gnss_lean_deg,acceleration_source,lean_conf,long_g,lat_g,vert_g,road_quality,measurement_source,dead_reckoned"
             )
             for (p in points) {
                 w.appendLine(
@@ -144,8 +148,8 @@ object RideExporter {
                         "${p.altitudeM ?: ""},${p.ellipsoidalAltitudeM ?: ""},${p.mslAltitudeM ?: ""}," +
                         "${p.geoidSeparationM ?: ""},${p.appliedGeoidCorrectionM ?: ""},${p.filteredElevationM ?: ""}," +
                         "${p.verticalAccuracyM ?: ""},${p.mslAccuracyM ?: ""},${p.altitudeSource},${p.altitudeReferenceSystem},${p.roadGradientPct ?: ""}," +
-                        "${p.speedMs},${p.speedAccuracyMps ?: ""},${p.bearingDeg},${p.bearingAccuracyDeg ?: ""},${p.accuracyM}," +
-                        "${p.leanAngleDeg ?: ""},${p.leanConfidence},${p.accelLongG ?: ""},${p.accelLatG ?: ""}," +
+                        "${p.speedMs.takeUnless { p.speedMeasured == false } ?: ""},${p.speedAccuracyMps ?: ""},${p.bearingDeg.takeUnless { p.bearingMeasured == false } ?: ""},${p.bearingAccuracyDeg ?: ""},${p.accuracyM}," +
+                        "${p.leanAngleDeg ?: ""},${p.idealizedGnssLeanDeg ?: ""},${p.accelerationSource ?: ""},${p.leanConfidence},${p.accelLongG ?: ""},${p.accelLatG ?: ""}," +
                         "${p.accelVertG ?: ""},${p.roadQuality},${p.measurementSource},${p.isDeadReckoned}"
                 )
             }
@@ -205,10 +209,12 @@ object RideExporter {
                     altitudeSource = p.altitudeSource,
                     altitudeReferenceSystem = p.altitudeReferenceSystem,
                     roadGradientPct = p.roadGradientPct,
-                    speedMs = p.speedMs,
-                    bearingDeg = p.bearingDeg,
+                    speedMs = p.speedMs.takeUnless { p.speedMeasured == false },
+                    bearingDeg = p.bearingDeg.takeUnless { p.bearingMeasured == false },
                     accuracyM = p.accuracyM,
                     leanAngleDeg = p.leanAngleDeg,
+                    idealizedGnssLeanDeg = p.idealizedGnssLeanDeg,
+                    accelerationSource = p.accelerationSource,
                     leanConfidence = p.leanConfidence,
                     accelLongG = p.accelLongG,
                     accelLatG = p.accelLatG,

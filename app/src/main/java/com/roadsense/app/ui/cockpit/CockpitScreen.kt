@@ -271,8 +271,8 @@ private fun TelemetryDashboard(
     isLandscape: Boolean
 ) {
     val isImperial = settings.unitSystem == UnitSystem.IMPERIAL
-    val rawSpeedKmh = basicGnss.speedKmh ?: dynamics.speedKmh ?: 0f
-    val speedVal = if (isImperial) rawSpeedKmh * 0.621371f else rawSpeedKmh
+    val rawSpeedKmh = basicGnss.speedKmh.takeIf { basicGnss.freshness == com.roadsense.app.core.model.GnssFreshness.FRESH }
+    val speedVal = rawSpeedKmh?.let { if (isImperial) it * 0.621371f else it }
     val maxGauge = if (isImperial) 120f else 180f
     val unitLabel = if (isImperial) "MPH" else "KM/H"
     val accText = when (gnss.fixStatus) {
@@ -480,14 +480,15 @@ private fun RoadViewDashboard(
     var follow by remember { mutableStateOf(true) }
 
     val isImperial = settings.unitSystem == UnitSystem.IMPERIAL
-    val rawSpeedKmh = basicGnss.speedKmh ?: dynamics.speedKmh ?: 0f
-    val speedVal = if (isImperial) rawSpeedKmh * 0.621371f else rawSpeedKmh
+    val rawSpeedKmh = basicGnss.speedKmh.takeIf { basicGnss.freshness == com.roadsense.app.core.model.GnssFreshness.FRESH }
+    val speedVal = rawSpeedKmh?.let { if (isImperial) it * 0.621371f else it }
 
     Box(modifier = Modifier.fillMaxSize()) {
         RoadSenseMapView(
             latitude = gnss.latitude,
             longitude = gnss.longitude,
-            bearingDeg = dynamics.headingDeg ?: basicGnss.courseDeg ?: 0f,
+            hasPosition = gnss.hasPosition && gnss.freshness == com.roadsense.app.core.model.GnssFreshness.FRESH,
+            bearingDeg = absoluteHeading(basicGnss, dynamics),
             speedKmh = rawSpeedKmh,
             is3dEnabled = is3d,
             headingUp = headingUp,
@@ -511,7 +512,7 @@ private fun RoadViewDashboard(
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 Text(
-                    text = speedVal.toInt().toString(),
+                    text = speedVal?.toInt()?.toString() ?: "—",
                     style = MaterialTheme.typography.displayMedium,
                     color = palette.textPrimary
                 )
@@ -589,11 +590,11 @@ private fun HybridDashboard(
 ) {
     val palette = LocalRoadSensePalette.current
     val isImperial = settings.unitSystem == UnitSystem.IMPERIAL
-    val rawSpeedKmh = basicGnss.speedKmh ?: dynamics.speedKmh ?: 0f
-    val speedVal = if (isImperial) rawSpeedKmh * 0.621371f else rawSpeedKmh
+    val rawSpeedKmh = basicGnss.speedKmh.takeIf { basicGnss.freshness == com.roadsense.app.core.model.GnssFreshness.FRESH }
+    val speedVal = rawSpeedKmh?.let { if (isImperial) it * 0.621371f else it }
     val distVal = if (isImperial) rideStats.distanceMeters / 1609.34 else rideStats.distanceMeters / 1000.0
     val distUnit = if (isImperial) "mi" else "km"
-    val headingDeg = dynamics.headingDeg ?: basicGnss.courseDeg ?: 0f
+    val headingDeg = absoluteHeading(basicGnss, dynamics)
 
     if (isLandscape) {
         // Dedicated Landscape Hybrid: Left = Speedometer + Telemetry, Right = Large Map
@@ -616,7 +617,7 @@ private fun HybridDashboard(
                     ) {
                         Column {
                             Text(
-                                text = speedVal.toInt().toString(),
+                                text = speedVal?.toInt()?.toString() ?: "—",
                                 style = MaterialTheme.typography.displayMedium,
                                 color = palette.textPrimary
                             )
@@ -627,7 +628,7 @@ private fun HybridDashboard(
                             )
                         }
                         Text(
-                            text = cardinalHeading(headingDeg),
+                            text = headingDeg?.let(::cardinalHeading) ?: "—",
                             style = MaterialTheme.typography.titleMedium,
                             color = palette.accent
                         )
@@ -665,6 +666,7 @@ private fun HybridDashboard(
             RoadSenseMapView(
                 latitude = gnss.latitude,
                 longitude = gnss.longitude,
+                hasPosition = gnss.hasPosition && gnss.freshness == com.roadsense.app.core.model.GnssFreshness.FRESH,
                 bearingDeg = headingDeg,
                 speedKmh = rawSpeedKmh,
                 is3dEnabled = allow3dMap && settings.prefer3dMap,
@@ -696,6 +698,7 @@ private fun HybridDashboard(
                 RoadSenseMapView(
                     latitude = gnss.latitude,
                     longitude = gnss.longitude,
+                    hasPosition = gnss.hasPosition && gnss.freshness == com.roadsense.app.core.model.GnssFreshness.FRESH,
                     bearingDeg = headingDeg,
                     speedKmh = rawSpeedKmh,
                     is3dEnabled = allow3dMap && settings.prefer3dMap,
@@ -713,7 +716,7 @@ private fun HybridDashboard(
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
                         Text(
-                            text = speedVal.toInt().toString(),
+                            text = speedVal?.toInt()?.toString() ?: "—",
                             style = MaterialTheme.typography.displayMedium,
                             color = palette.textPrimary
                         )
@@ -774,9 +777,9 @@ private fun MinimalDashboard(
 ) {
     val isImperial = settings.unitSystem == UnitSystem.IMPERIAL
     val rawSpeedKmh = basicGnss.speedKmh ?: 0f
-    val speedVal = if (isImperial) rawSpeedKmh * 0.621371f else rawSpeedKmh
+    val speedVal = rawSpeedKmh?.let { if (isImperial) it * 0.621371f else it }
     val distVal = if (isImperial) rideStats.distanceMeters / 1609.34 else rideStats.distanceMeters / 1000.0
-    val headingText = (basicGnss.courseDeg ?: dynamics.headingDeg)?.let { cardinalHeading(it) } ?: "—"
+    val headingText = absoluteHeading(basicGnss, dynamics)?.let { cardinalHeading(it) } ?: "—"
     val gnssTime = if (gnss.timestampMs > 0L && (gnss.fixStatus == GnssFixStatus.FIX_2D || gnss.fixStatus == GnssFixStatus.FIX_3D)) {
         com.roadsense.app.ui.components.formatGnssTime(gnss.timestampMs)
     } else {
@@ -798,7 +801,7 @@ private fun MinimalDashboard(
         ) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Text(
-                    text = speedVal.toInt().toString(),
+                    text = speedVal?.toInt()?.toString() ?: "—",
                     style = MaterialTheme.typography.displayLarge.copy(fontSize = 86.sp, lineHeight = 88.sp),
                     color = RoadSenseColors.RacingOrange
                 )
@@ -857,7 +860,7 @@ private fun MinimalDashboard(
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             Text(
-                text = speedVal.toInt().toString(),
+                text = speedVal?.toInt()?.toString() ?: "—",
                 style = MaterialTheme.typography.displayLarge.copy(fontSize = 112.sp, lineHeight = 116.sp),
                 color = RoadSenseColors.RacingOrange
             )
@@ -986,4 +989,14 @@ private fun availabilityLabel(state: AvailabilityState): String = when (state) {
     AvailabilityState.UNSUPPORTED_HARDWARE -> "Unsupported"
     AvailabilityState.LEGACY_UNKNOWN -> "Legacy ride"
     else -> "Unavailable"
+}
+
+
+private fun absoluteHeading(basic: BasicGnssTelemetry, dynamics: VehicleDynamicsState): Float? {
+    val course = basic.courseDeg.takeIf {
+        basic.freshness == com.roadsense.app.core.model.GnssFreshness.FRESH && (basic.speedKmh ?: 0f) > 5.4f
+    }
+    return course ?: dynamics.headingDeg.takeIf {
+        dynamics.headingSource == com.roadsense.app.core.model.HeadingSource.MAGNETIC_NORTH
+    }
 }

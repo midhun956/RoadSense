@@ -16,6 +16,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
+import androidx.compose.runtime.snapshotFlow
+import kotlinx.coroutines.flow.first
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -58,8 +60,9 @@ import kotlin.math.sqrt
 fun RoadSenseMapView(
     latitude: Double,
     longitude: Double,
-    bearingDeg: Float,
-    speedKmh: Float,
+    hasPosition: Boolean,
+    bearingDeg: Float?,
+    speedKmh: Float?,
     is3dEnabled: Boolean,
     headingUp: Boolean,
     followVehicle: Boolean,
@@ -78,6 +81,7 @@ fun RoadSenseMapView(
     var userOverrodeZoom by remember { mutableStateOf(false) }
 
     // Latest values read directly inside the render loop without restarting LaunchedEffect
+    val latestHasPosition by rememberUpdatedState(hasPosition)
     val latestLat by rememberUpdatedState(latitude)
     val latestLon by rememberUpdatedState(longitude)
     val latestBearing by rememberUpdatedState(bearingDeg)
@@ -177,7 +181,7 @@ fun RoadSenseMapView(
     LaunchedEffect(is3dEnabled, headingUp, mapLibreMap) {
         val map = mapLibreMap ?: return@LaunchedEffect
         val tilt = if (is3dEnabled) 55.0 else 0.0
-        val camBearing = if (headingUp) latestBearing.toDouble() else 0.0
+        val camBearing = if (headingUp) (latestBearing ?: 0f).toDouble() else 0.0
         val pos = CameraPosition.Builder(map.cameraPosition)
             .tilt(tilt)
             .bearing(camBearing)
@@ -195,7 +199,7 @@ fun RoadSenseMapView(
         var gatedLon = 0.0
         var renderLat = 0.0
         var renderLon = 0.0
-        var renderBearing = latestBearing
+        var renderBearing = latestBearing ?: 0f
         var lastPuckLat = 0.0
         var lastPuckLon = 0.0
         var lastPuckAcc = -1f
@@ -206,7 +210,13 @@ fun RoadSenseMapView(
         var hasCenteredOnce = false
         var lastFrameNs = 0L
 
+        fun target() = listOf(
+            latestHasPosition, latestLat, latestLon, latestBearing, latestSpeedKmh,
+            latestAccuracyM, latestFollow, latest3d, latestHeadingUp, latestMaxFps, userOverrodeZoom
+        )
         while (true) {
+            val frameTarget = target()
+            var settled = false
             withFrameNanos { frameNs ->
                 val minFrameIntervalNs = 1_000_000_000L / latestMaxFps.coerceIn(10, 60)
                 if (lastFrameNs != 0L && (frameNs - lastFrameNs) < minFrameIntervalNs) {
@@ -217,14 +227,15 @@ fun RoadSenseMapView(
 
                 val rawLat = latestLat
                 val rawLon = latestLon
-                val targetBearing = if (latestHeadingUp) latestBearing else 0f
+                val targetBearing = if (latestHeadingUp) latestBearing ?: 0f else 0f
 
                 // Smooth shortest-angle interpolation for bearing
                 val angleDiff = ((targetBearing - renderBearing + 540f) % 360f) - 180f
                 val bearingAlpha = (1f - kotlin.math.exp(-14f * dtSec)).coerceIn(0.05f, 1f)
                 renderBearing = ((renderBearing + angleDiff * bearingAlpha) + 360f) % 360f
 
-                if (rawLat != 0.0 || rawLon != 0.0) {
+                if (latestHasPosition) {
+                    val firstFix = !hasFix
                     if (!hasFix) {
                         gatedLat = rawLat
                         gatedLon = rawLon
@@ -235,7 +246,7 @@ fun RoadSenseMapView(
                         val jumpM = haversineMeters(gatedLat, gatedLon, rawLat, rawLon)
                         val stationaryThreshold = maxOf(latestAccuracyM * 0.6, 5.0)
                         // Stationary drift gate: ignore GPS wandering when parked
-                        if (latestSpeedKmh >= 2.8f || jumpM > stationaryThreshold) {
+                        if ((latestSpeedKmh ?: 0f) >= 2.8f || jumpM > stationaryThreshold) {
                             gatedLat = rawLat
                             gatedLon = rawLon
                         }
@@ -247,7 +258,7 @@ fun RoadSenseMapView(
                     renderLon += (gatedLon - renderLon) * posAlpha
 
                     // Skip GeoJSON/JNI updates when puck hasn't moved
-                    if (abs(renderLat - lastPuckLat) > 1e-7 || abs(renderLon - lastPuckLon) > 1e-7 || abs(latestAccuracyM - lastPuckAcc) > 0.5f) {
+                    if (firstFix || abs(renderLat - lastPuckLat) > 1e-7 || abs(renderLon - lastPuckLon) > 1e-7 || abs(latestAccuracyM - lastPuckAcc) > 0.5f) {
                         lastPuckLat = renderLat
                         lastPuckLon = renderLon
                         lastPuckAcc = latestAccuracyM
@@ -261,7 +272,15 @@ fun RoadSenseMapView(
                     }
                 }
 
-                if (latestFollow) {
+                if (!latestHasPosition && hasFix) {
+                    hasFix = false
+                    hasCenteredOnce = false
+                    for (id in listOf("roadsense-vehicle-source", "roadsense-accuracy-source")) {
+                        style.getSourceAs<GeoJsonSource>(id)?.setGeoJson(org.maplibre.geojson.FeatureCollection.fromFeatures(emptyList()))
+                    }
+                }
+
+                if (latestFollow && hasFix) {
                     val bearingChanged = abs(((renderBearing - lastAppliedBearing + 540f) % 360f) - 180f) > 0.15f
                     val posChanged = abs(renderLat - lastAppliedLat) > 1e-7 || abs(renderLon - lastAppliedLon) > 1e-7
                     if (!hasCenteredOnce || bearingChanged || posChanged) {
@@ -287,8 +306,8 @@ fun RoadSenseMapView(
                             } else {
                                 // Speed-dependent zoom with gentle damping
                                 val desiredZoom = when {
-                                    latestSpeedKmh > 85f -> 14.8
-                                    latestSpeedKmh > 45f -> 15.8
+                                    (latestSpeedKmh ?: 0f) > 85f -> 14.8
+                                    (latestSpeedKmh ?: 0f) > 45f -> 15.8
                                     else -> 16.6
                                 }
                                 val curZ = map.cameraPosition.zoom
@@ -305,6 +324,12 @@ fun RoadSenseMapView(
                         }
                     }
                 }
+                settled = (!hasFix || haversineMeters(renderLat, renderLon, gatedLat, gatedLon) < 0.05) &&
+                    abs(angleDiff) < 0.1f
+            }
+            if (settled) {
+                snapshotFlow { target() }.first { it != frameTarget }
+                lastFrameNs = 0L
             }
         }
     }

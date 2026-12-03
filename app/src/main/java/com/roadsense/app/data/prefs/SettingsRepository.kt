@@ -9,7 +9,6 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.roadsense.app.core.model.AltitudeReferenceSystem
-import com.roadsense.app.core.model.AppThemeMode
 import com.roadsense.app.core.model.CockpitMode
 import com.roadsense.app.core.model.MountType
 import com.roadsense.app.core.model.MountingCalibration
@@ -20,16 +19,18 @@ import com.roadsense.app.core.model.UnitSystem
 import com.roadsense.app.core.model.VehicleType
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
 private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "roadsense_prefs")
 
+@Serializable
 data class UserSettings(
     val vehicleType: VehicleType = VehicleType.TWO_WHEELER,
     val recordingConfig: RecordingConfig = RecordingConfig.FIXED_MOUNT,
     val powerProfile: PowerProfile = PowerProfile.BALANCED,
-    val themeMode: AppThemeMode = AppThemeMode.DARK,
     val unitSystem: UnitSystem = UnitSystem.METRIC,
     val defaultCockpitMode: CockpitMode = CockpitMode.TELEMETRY,
     val keepScreenOn: Boolean = true,
@@ -47,7 +48,7 @@ data class UserSettings(
     ),
     val calibration: MountingCalibration = MountingCalibration(),
     val preferredAltitudeReference: AltitudeReferenceSystem = AltitudeReferenceSystem.MSL_ORTHOMETRIC,
-    val customTileKeyOrUrl: String = ""
+    @Transient val customTileKeyOrUrl: String = ""
 )
 
 class SettingsRepository(private val context: Context) {
@@ -57,7 +58,6 @@ class SettingsRepository(private val context: Context) {
         val VEHICLE_TYPE = stringPreferencesKey("vehicle_type")
         val RECORDING_CONFIG = stringPreferencesKey("recording_config")
         val POWER_PROFILE = stringPreferencesKey("power_profile")
-        val THEME_MODE = stringPreferencesKey("theme_mode")
         val UNIT_SYSTEM = stringPreferencesKey("unit_system")
         val DEFAULT_COCKPIT_MODE = stringPreferencesKey("default_cockpit_mode")
         val KEEP_SCREEN_ON = booleanPreferencesKey("keep_screen_on")
@@ -91,7 +91,6 @@ class SettingsRepository(private val context: Context) {
             vehicleType = enumOrDefault(prefs[Keys.VEHICLE_TYPE], defaultSettings.vehicleType),
             recordingConfig = effectiveConfig,
             powerProfile = enumOrDefault(prefs[Keys.POWER_PROFILE], defaultSettings.powerProfile),
-            themeMode = enumOrDefault(prefs[Keys.THEME_MODE], defaultSettings.themeMode),
             unitSystem = enumOrDefault(prefs[Keys.UNIT_SYSTEM], defaultSettings.unitSystem),
             defaultCockpitMode = enumOrDefault(prefs[Keys.DEFAULT_COCKPIT_MODE], defaultSettings.defaultCockpitMode),
             keepScreenOn = prefs[Keys.KEEP_SCREEN_ON] ?: defaultSettings.keepScreenOn,
@@ -115,10 +114,6 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setPowerProfile(profile: PowerProfile) {
         context.dataStore.edit { it[Keys.POWER_PROFILE] = profile.name }
-    }
-
-    suspend fun setThemeMode(mode: AppThemeMode) {
-        context.dataStore.edit { it[Keys.THEME_MODE] = mode.name }
     }
 
     suspend fun setUnitSystem(unit: UnitSystem) {
@@ -169,6 +164,23 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setCustomTileKeyOrUrl(value: String) {
         context.dataStore.edit { it[Keys.CUSTOM_TILE_KEY_OR_URL] = value.trim() }
+    }
+
+    internal suspend fun restoreBackupSettings(settings: UserSettings) {
+        context.dataStore.edit {
+            it[Keys.VEHICLE_TYPE] = settings.vehicleType.name
+            it[Keys.RECORDING_CONFIG] = settings.recordingConfig.name
+            it[Keys.POWER_PROFILE] = settings.powerProfile.name
+            it[Keys.UNIT_SYSTEM] = settings.unitSystem.name
+            it[Keys.DEFAULT_COCKPIT_MODE] = settings.defaultCockpitMode.name
+            it[Keys.KEEP_SCREEN_ON] = settings.keepScreenOn
+            it[Keys.IMMERSIVE_MODE] = settings.immersiveMode
+            it[Keys.PREFER_3D_MAP] = settings.prefer3dMap
+            it[Keys.AUTO_RIDE_DETECTION] = settings.autoRideDetection
+            it[Keys.TELEMETRY_CARDS] = settings.enabledTelemetryCards.map { card -> card.name }.toSet()
+            it[Keys.CALIBRATION_JSON] = json.encodeToString(settings.calibration)
+            it[Keys.ALTITUDE_REF_PREF] = settings.preferredAltitudeReference.name
+        }
     }
 
     private inline fun <reified T : Enum<T>> enumOrDefault(raw: String?, fallback: T): T {

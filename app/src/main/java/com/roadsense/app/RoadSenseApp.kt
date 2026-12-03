@@ -7,6 +7,7 @@ import com.roadsense.app.core.diagnostics.DiagnosticRecorder
 import com.roadsense.app.core.fusion.SensorFusionEngine
 import com.roadsense.app.core.perf.PerformanceLabEngine
 import com.roadsense.app.core.road.RoadIntelligenceEngine
+import com.roadsense.app.data.backup.RoadSenseBackup
 import com.roadsense.app.data.db.RoadSenseDatabase
 import com.roadsense.app.data.prefs.SettingsRepository
 import com.roadsense.app.hardware.inspector.HardwareInspector
@@ -32,7 +33,7 @@ class RoadSenseContainer(application: Application) {
     val powerProfileManager = PowerProfileManager(application).apply { startMonitoring() }
     val sensorManager = CentralizedSensorManager(application, powerProfileManager)
     val altitudeEstimator = AltitudeEstimator(application)
-    val diagnosticRecorder = DiagnosticRecorder()
+    val diagnosticRecorder = DiagnosticRecorder(application.cacheDir)
     val gnssEngine = GnssLocationEngine(application, powerProfileManager, appScope, altitudeEstimator)
     val hardwareInspector = HardwareInspector(sensorManager)
 
@@ -41,8 +42,10 @@ class RoadSenseContainer(application: Application) {
         RoadSenseDatabase::class.java,
         "roadsense.db"
     )
-        .addMigrations(RoadSenseDatabase.MIGRATION_1_2, RoadSenseDatabase.MIGRATION_2_3)
+        .addMigrations(RoadSenseDatabase.MIGRATION_1_2, RoadSenseDatabase.MIGRATION_2_3, RoadSenseDatabase.MIGRATION_3_4)
         .build()
+
+    val backup = RoadSenseBackup(application.contentResolver, database, settingsRepository)
 
     val sensorFusionEngine = SensorFusionEngine(sensorManager, gnssEngine, appScope, diagnosticRecorder)
     val roadIntelligenceEngine = RoadIntelligenceEngine(sensorManager, gnssEngine, appScope)

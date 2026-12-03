@@ -127,7 +127,7 @@ class RoadSenseMathAndEngineTest {
         // +2 m/s over 1s => ~0.204 G
         assertEquals(2.0f / 9.80665f, dyn!!.longitudinalG, 0.02f)
         // +20 deg wraparound (350 -> 10) => positive lateral accel & idealized lean
-        assertTrue(dyn.lateralG > 0.3f)
+        assertTrue(dyn.lateralG!! > 0.3f)
         assertNotNull(dyn.turnRadiusM)
         assertNotNull(dyn.idealizedCornerLeanDeg)
     }
@@ -141,8 +141,8 @@ class RoadSenseMathAndEngineTest {
             startTimeMs = 1000L, endTimeMs = 5000L
         )
         val points = listOf(
-            TrackPointEntity(rideId = 1L, segmentIndex = 0, timestampMs = 1000L, lat = 9.93, lon = 76.26, altitudeM = null, speedMs = 10f, bearingDeg = 90f, accuracyM = 5f),
-            TrackPointEntity(rideId = 1L, segmentIndex = 1, timestampMs = 4000L, lat = 9.94, lon = 76.27, altitudeM = 15.0, speedMs = 12f, bearingDeg = 95f, accuracyM = 5f)
+            TrackPointEntity(rideId = 1L, segmentIndex = 0, timestampMs = 1000L, lat = 9.93, lon = 76.26, altitudeM = 120.0, altitudeReferenceSystem = "WGS84_ELLIPSOID", speedMs = 0f, bearingDeg = 0f, accuracyM = 5f, speedMeasured = false, bearingMeasured = false),
+            TrackPointEntity(rideId = 1L, segmentIndex = 1, timestampMs = 4000L, lat = 9.94, lon = 76.27, altitudeM = 15.0, altitudeReferenceSystem = "MSL_ORTHOMETRIC", speedMs = 12f, bearingDeg = 95f, accuracyM = 5f)
         )
 
         val gpxOut = ByteArrayOutputStream()
@@ -150,8 +150,9 @@ class RoadSenseMathAndEngineTest {
         val gpxStr = gpxOut.toString(Charsets.UTF_8.name())
         // Two separate <trkseg> blocks for segment 0 and segment 1
         assertEquals(2, gpxStr.split("<trkseg>").size - 1)
-        // Only one <ele> tag since point 0 had null altitude
+        // Only the explicitly MSL elevation can be represented by GPX <ele>.
         assertEquals(1, gpxStr.split("<ele>").size - 1)
+        assertTrue(gpxStr.contains("<ele>15.0</ele>"))
 
         val csvOut = ByteArrayOutputStream()
         RideExporter.exportCsv(points, csvOut)

@@ -44,6 +44,8 @@ class PerformanceLabEngine(
     private val scope: CoroutineScope? = null
 ) {
     companion object {
+        // Standing-start timers exclude the rollout below 1.5 km/h to reject GNSS stationary jitter.
+        private const val START_ROLLOUT_KMH = 1.5f
         private const val CONSUMER_ID = "PerformanceLabEngine"
     }
 
@@ -149,11 +151,11 @@ class PerformanceLabEngine(
         if (cur.isArmed && !cur.isRunning) {
             val trigger = when {
                 isBrakingTest -> lastSpeedKmh >= target.startKmh && speedKmh < target.startKmh
-                target.startKmh == 0f -> lastSpeedKmh < 1.5f && speedKmh >= 1.5f
+                target.startKmh == 0f -> lastSpeedKmh < START_ROLLOUT_KMH && speedKmh >= START_ROLLOUT_KMH
                 else -> lastSpeedKmh < target.startKmh && speedKmh >= target.startKmh
             }
             if (trigger && lastSampleNanos > 0L) {
-                val threshold = if (target.startKmh == 0f) 1.5f else target.startKmh
+                val threshold = if (target.startKmh == 0f) START_ROLLOUT_KMH else target.startKmh
                 val denom = (speedKmh - lastSpeedKmh).takeIf { abs(it) > 1e-3f } ?: 1f
                 val frac = ((threshold - lastSpeedKmh) / denom).coerceIn(0f, 1f)
                 startTimeNanos = lastSampleNanos + ((timestampNanos - lastSampleNanos) * frac).toLong()

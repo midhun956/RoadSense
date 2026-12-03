@@ -39,6 +39,11 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.Dispatchers
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -193,9 +198,19 @@ private fun VehicleDynamicsView(
     dynamics: VehicleDynamicsState
 ) {
     val palette = LocalRoadSensePalette.current
-    DisposableEffect(Unit) {
-        container.sensorFusionEngine.start(requireMotionSensors = true)
-        onDispose { container.sensorFusionEngine.stop() }
+    val lifecycle by androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle.currentStateFlow.collectAsState()
+    val visible = lifecycle.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)
+    DisposableEffect(visible) {
+        if (visible) {
+            container.gnssEngine.addConsumer("DynamicsLab")
+            container.sensorFusionEngine.start("DynamicsLab")
+        }
+        onDispose {
+            if (visible) {
+                container.gnssEngine.removeConsumer("DynamicsLab")
+                container.sensorFusionEngine.stop("DynamicsLab")
+            }
+        }
     }
 
     val trail = remember(dynamics.combinedG, dynamics.lateralG, dynamics.longitudinalG) {
@@ -204,7 +219,7 @@ private fun VehicleDynamicsView(
         }
     }
     val leanHistory = remember(dynamics.leanAngleDeg, dynamics.yawRateDegPerSec, dynamics.rollDeg) {
-        container.sensorFusionEngine.leanHistoryBuffer.toArray()
+        container.sensorFusionEngine.leanHistory()
     }
 
     Column(
@@ -335,7 +350,7 @@ private fun VibrationLabView(container: RoadSenseContainer) {
     var spectrum by remember { mutableStateOf(FftProcessor.computeSpectrum(FloatArray(0), 100f)) }
     var waveform by remember { mutableStateOf(FloatArray(0)) }
 
-    DisposableEffect(Unit) {
+    androidx.lifecycle.compose.LifecycleStartEffect(Unit) {
         val id = "VibrationLab"
         container.sensorManager.subscribe(
             SensorSubscriptionRequest(
@@ -346,7 +361,7 @@ private fun VibrationLabView(container: RoadSenseContainer) {
                 isLabSession = true
             )
         )
-        onDispose { container.sensorManager.unsubscribeAllForConsumer(id) }
+        onStopOrDispose { container.sensorManager.unsubscribeAllForConsumer(id) }
     }
 
     LaunchedEffect(Unit) {
@@ -428,6 +443,12 @@ private fun PerformanceLabView(
     perfState: PerfLabState,
     gradientPct: Float
 ) {
+    androidx.lifecycle.compose.LifecycleStartEffect(container) {
+        onStopOrDispose {
+            val state = container.performanceLabEngine.state.value
+            if (state.isArmed || state.isRunning) container.performanceLabEngine.cancel()
+        }
+    }
     val palette = LocalRoadSensePalette.current
     Column(
         modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
@@ -435,7 +456,7 @@ private fun PerformanceLabView(
     ) {
         RoadSenseCard(modifier = Modifier.fillMaxWidth()) {
             Text(
-                text = "SAFETY NOTICE: Use Performance Lab only on legal, closed, and controlled tracks. Smartphone GNSS update rates (~1 Hz) introduce timing uncertainty.",
+                text = "SAFETY NOTICE: Use Performance Lab only on legal, closed, and controlled tracks. Standing-start timings begin at 1.5 km/h. Smartphone GNSS update rates (~1 Hz) introduce timing uncertainty.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = palette.warning,
                 modifier = Modifier.padding(12.dp)
@@ -512,16 +533,33 @@ private fun OrientationLabView(
     gnss: GnssState,
     dynamics: VehicleDynamicsState
 ) {
-    DisposableEffect(Unit) {
-        container.sensorFusionEngine.start(requireMotionSensors = true)
-        onDispose { container.sensorFusionEngine.stop() }
+    val lifecycle by androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle.currentStateFlow.collectAsState()
+    val visible = lifecycle.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)
+    DisposableEffect(visible) {
+        if (visible) {
+            container.sensorFusionEngine.start("HorizonLab")
+        }
+        onDispose {
+            if (visible) {
+                container.sensorFusionEngine.stop("HorizonLab")
+            }
+        }
     }
     Column(
         modifier = Modifier.fillMaxSize().padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            TelemetryCard("Heading", dynamics.headingDeg?.let { cardinalHeading(it) } ?: "—", subtitle = dynamics.headingSource.name, modifier = Modifier.weight(1f))
+            TelemetryCard(
+                "Heading",
+                dynamics.headingDeg?.let {
+                    if (dynamics.headingSource == com.roadsense.app.core.model.HeadingSource.RELATIVE_GYRO) {
+                        String.format(Locale.US, "%.0f°", it)
+                    } else cardinalHeading(it)
+                } ?: "—",
+                subtitle = dynamics.headingSource.name,
+                modifier = Modifier.weight(1f)
+            )
             TelemetryCard("Yaw Rate", dynamics.yawRateDegPerSec?.let { String.format(Locale.US, "%.1f°/s", it) } ?: "—", modifier = Modifier.weight(1f))
         }
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -596,9 +634,14 @@ private fun DataRecorderView(container: RoadSenseContainer) {
     var fileBytes by remember { mutableLongStateOf(0L) }
     var lastFile by remember { mutableStateOf<java.io.File?>(null) }
 
-    DisposableEffect(isRecording, recAccel, recGyro, recRot, recMag) {
+    val lifecycle by androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle.currentStateFlow.collectAsState()
+    val visible = lifecycle.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)
+    LaunchedEffect(visible) {
+        if (!visible) isRecording = false
+    }
+    DisposableEffect(visible, isRecording, recAccel, recGyro, recRot, recMag) {
         val id = "RawDataRecorder"
-        if (isRecording) {
+        if (visible && isRecording) {
             if (recAccel) {
                 container.sensorManager.subscribe(SensorSubscriptionRequest(id, "Data Recorder", Sensor.TYPE_ACCELEROMETER, 50, isLabSession = true))
             }
@@ -711,17 +754,32 @@ private fun SynchronizedDiagnosticsCard(container: RoadSenseContainer) {
     var syncCount by remember { mutableIntStateOf(container.diagnosticRecorder.size()) }
     var lastSyncFile by remember { mutableStateOf<java.io.File?>(null) }
 
-    DisposableEffect(syncActive) {
-        if (syncActive) {
+    val lifecycle by androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle.currentStateFlow.collectAsState()
+    val visible = lifecycle.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)
+    val scope = rememberCoroutineScope()
+    var syncError by remember { mutableStateOf<String?>(null) }
+    val capture = syncActive && visible
+    LaunchedEffect(visible) {
+        if (!visible) syncActive = false
+    }
+    DisposableEffect(capture) {
+        if (capture) {
             container.diagnosticRecorder.start()
             container.gnssEngine.addConsumer("SyncDiagnostics")
-            container.sensorFusionEngine.start(requireMotionSensors = true)
+            container.sensorFusionEngine.start("SyncDiagnostics")
+            if (container.sensorManager.isSensorAvailable(android.hardware.Sensor.TYPE_PRESSURE)) {
+                container.sensorManager.subscribe(com.roadsense.app.hardware.sensor.SensorSubscriptionRequest(
+                    consumerId = "SyncDiagnostics", reason = "Diagnostic pressure",
+                    sensorType = android.hardware.Sensor.TYPE_PRESSURE, requestedHz = 2, isLabSession = true
+                ))
+            }
         }
         onDispose {
-            if (syncActive) {
+            if (capture) {
                 container.diagnosticRecorder.stop()
                 container.gnssEngine.removeConsumer("SyncDiagnostics")
-                container.sensorFusionEngine.stop()
+                container.sensorFusionEngine.stop("SyncDiagnostics")
+                container.sensorManager.unsubscribeAllForConsumer("SyncDiagnostics")
             }
         }
     }
@@ -737,11 +795,12 @@ private fun SynchronizedDiagnosticsCard(container: RoadSenseContainer) {
         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("SYNCHRONIZED DIAGNOSTICS (OFF BY DEFAULT)", style = MaterialTheme.typography.labelSmall, color = palette.accent)
             Text(
-                text = "Captures bounded synchronized GNSS, attitude, bias, impact, and altitude/geoid snapshots.",
+                text = "Records synchronized GNSS, attitude, bias, impact, and altitude/geoid snapshots.",
                 style = MaterialTheme.typography.bodySmall,
                 color = palette.textSecondary
             )
-            Text("Buffered snapshots: $syncCount", style = MaterialTheme.typography.labelSmall, color = palette.textPrimary)
+            syncError?.let { Text(it, color = palette.warning) }
+            Text("Recorded snapshots: $syncCount", style = MaterialTheme.typography.labelSmall, color = palette.textPrimary)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(
                     onClick = {
@@ -760,16 +819,27 @@ private fun SynchronizedDiagnosticsCard(container: RoadSenseContainer) {
                 }
                 Button(
                     onClick = {
-                        val file = java.io.File(context.cacheDir, "roadsense_diag_${System.currentTimeMillis()}.csv")
-                        java.io.FileOutputStream(file).use { container.diagnosticRecorder.exportCsv(it) }
-                        lastSyncFile = file
-                        val uri = androidx.core.content.FileProvider.getUriForFile(context, "${context.packageName}.provider", file)
-                        val intent = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
-                            type = "text/csv"
-                            putExtra(android.content.Intent.EXTRA_STREAM, uri)
-                            addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        scope.launch {
+                            try {
+                                val file = java.io.File(context.cacheDir, "roadsense_diag_${System.currentTimeMillis()}.csv")
+                                withContext(Dispatchers.IO) {
+                                    java.io.FileOutputStream(file).use { container.diagnosticRecorder.exportCsv(it) }
+                                }
+                                lastSyncFile = file
+                                val uri = androidx.core.content.FileProvider.getUriForFile(context, "${context.packageName}.provider", file)
+                                val intent = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+                                    type = "text/csv"
+                                    putExtra(android.content.Intent.EXTRA_STREAM, uri)
+                                    addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                }
+                                runCatching { context.startActivity(android.content.Intent.createChooser(intent, "Share Diagnostic CSV")) }
+                                syncError = null
+                            } catch (error: java.io.IOException) {
+                                syncError = error.message ?: "Diagnostic export failed"
+                            } catch (error: IllegalStateException) {
+                                syncError = error.message ?: "Diagnostic export failed"
+                            }
                         }
-                        runCatching { context.startActivity(android.content.Intent.createChooser(intent, "Share Diagnostic CSV")) }
                     },
                     enabled = syncCount > 0 && !syncActive,
                     colors = ButtonDefaults.buttonColors(containerColor = palette.surfaceElevated, contentColor = palette.textPrimary),
@@ -779,16 +849,27 @@ private fun SynchronizedDiagnosticsCard(container: RoadSenseContainer) {
                 }
                 Button(
                     onClick = {
-                        val file = java.io.File(context.cacheDir, "roadsense_diag_${System.currentTimeMillis()}.json")
-                        java.io.FileOutputStream(file).use { container.diagnosticRecorder.exportJson(it) }
-                        lastSyncFile = file
-                        val uri = androidx.core.content.FileProvider.getUriForFile(context, "${context.packageName}.provider", file)
-                        val intent = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
-                            type = "application/json"
-                            putExtra(android.content.Intent.EXTRA_STREAM, uri)
-                            addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        scope.launch {
+                            try {
+                                val file = java.io.File(context.cacheDir, "roadsense_diag_${System.currentTimeMillis()}.json")
+                                withContext(Dispatchers.IO) {
+                                    java.io.FileOutputStream(file).use { container.diagnosticRecorder.exportJson(it) }
+                                }
+                                lastSyncFile = file
+                                val uri = androidx.core.content.FileProvider.getUriForFile(context, "${context.packageName}.provider", file)
+                                val intent = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+                                    type = "application/json"
+                                    putExtra(android.content.Intent.EXTRA_STREAM, uri)
+                                    addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                }
+                                runCatching { context.startActivity(android.content.Intent.createChooser(intent, "Share Diagnostic JSON")) }
+                                syncError = null
+                            } catch (error: java.io.IOException) {
+                                syncError = error.message ?: "Diagnostic export failed"
+                            } catch (error: IllegalStateException) {
+                                syncError = error.message ?: "Diagnostic export failed"
+                            }
                         }
-                        runCatching { context.startActivity(android.content.Intent.createChooser(intent, "Share Diagnostic JSON")) }
                     },
                     enabled = syncCount > 0 && !syncActive,
                     colors = ButtonDefaults.buttonColors(containerColor = palette.surfaceElevated, contentColor = palette.textPrimary),

@@ -238,7 +238,7 @@ private fun RideDetailView(
         }
     }
     val selectedPoint = points.getOrNull(timelineIndex.coerceIn(0, (points.size - 1).coerceAtLeast(0)))
-    val speedProfile = remember(points) { points.map { it.speedMs * 3.6f }.toFloatArray() }
+    val speedProfile = remember(points) { points.mapNotNull { it.speedMs.takeUnless { _ -> it.speedMeasured == false }?.times(3.6f) }.toFloatArray() }
     val altProfile = remember(points) {
         points.mapNotNull { (it.filteredElevationM ?: it.mslAltitudeM ?: it.altitudeM)?.toFloat() }.toFloatArray()
     }
@@ -369,8 +369,9 @@ private fun RideDetailView(
                 RoadSenseMapView(
                     latitude = selectedPoint.lat,
                     longitude = selectedPoint.lon,
-                    bearingDeg = selectedPoint.bearingDeg,
-                    speedKmh = selectedPoint.speedMs * 3.6f,
+                    hasPosition = true,
+                    bearingDeg = selectedPoint.bearingDeg.takeUnless { selectedPoint.bearingMeasured == false },
+                    speedKmh = selectedPoint.speedMs.takeUnless { selectedPoint.speedMeasured == false }?.times(3.6f),
                     is3dEnabled = false,
                     headingUp = false,
                     followVehicle = true,
@@ -412,7 +413,7 @@ private fun RideDetailView(
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Text(
-                            text = String.format(Locale.US, "%.0f km/h", selectedPoint.speedMs * 3.6f),
+                            text = if (selectedPoint.speedMeasured == false) "— km/h" else String.format(Locale.US, "%.0f km/h", selectedPoint.speedMs * 3.6f),
                             style = MaterialTheme.typography.bodyMedium,
                             color = palette.textPrimary
                         )
@@ -424,7 +425,7 @@ private fun RideDetailView(
                             color = palette.textSecondary
                         )
                         Text(
-                            text = selectedPoint.leanAngleDeg?.let { String.format(Locale.US, "Lean %.1f°", it) } ?: "Lean —",
+                            text = selectedPoint.leanAngleDeg?.let { String.format(Locale.US, "Lean %.1f°", it) } ?: selectedPoint.idealizedGnssLeanDeg?.let { String.format(Locale.US, "Idealized GNSS lean %.1f°", it) } ?: "Lean —",
                             style = MaterialTheme.typography.bodyMedium,
                             color = palette.textSecondary
                         )

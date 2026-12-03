@@ -38,7 +38,6 @@ import androidx.compose.ui.unit.dp
 import com.roadsense.app.RoadSenseContainer
 import com.roadsense.app.core.calibration.MountingCalibrationSolver
 import com.roadsense.app.core.math.Vec3
-import com.roadsense.app.core.model.AppThemeMode
 import com.roadsense.app.core.model.CockpitMode
 import com.roadsense.app.core.model.MountType
 import com.roadsense.app.core.model.PowerHealthState
@@ -69,6 +68,10 @@ fun SettingsScreen(
     val scope = rememberCoroutineScope()
     var showPowerDetail by remember { mutableStateOf(false) }
     var isCalibrating by remember { mutableStateOf(false) }
+    var calibrationJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    androidx.lifecycle.compose.LifecycleStartEffect(container) {
+        onStopOrDispose { calibrationJob?.cancel() }
+    }
     var selectedMount by remember(settings.calibration.mountType) { mutableStateOf(settings.calibration.mountType) }
     var customTileInput by remember(settings.customTileKeyOrUrl) { mutableStateOf(settings.customTileKeyOrUrl) }
 
@@ -143,39 +146,44 @@ fun SettingsScreen(
                             return@Button
                         }
                         isCalibrating = true
-                        scope.launch {
-                            val accelSamples = mutableStateListOf<Vec3>()
-                            val gyroSamples = mutableStateListOf<Vec3>()
+                        calibrationJob = scope.launch {
                             val id = "CalibrationWizard"
-                            container.sensorManager.subscribe(
-                                SensorSubscriptionRequest(id, "Calibration", Sensor.TYPE_ACCELEROMETER, 50, isLabSession = true)
-                            )
-                            if (container.sensorManager.isSensorAvailable(Sensor.TYPE_GYROSCOPE)) {
+                            container.sensorFusionEngine.setCalibrationInProgress(true)
+                            try {
+                                val accelSamples = mutableStateListOf<Vec3>()
+                                val gyroSamples = mutableStateListOf<Vec3>()
                                 container.sensorManager.subscribe(
-                                    SensorSubscriptionRequest(id, "Calibration", Sensor.TYPE_GYROSCOPE, 50, isLabSession = true)
+                                    SensorSubscriptionRequest(id, "Calibration", Sensor.TYPE_ACCELEROMETER, 50, isLabSession = true)
                                 )
-                            }
-                            val collectJob = launch {
-                                container.sensorManager.samples.collect { s ->
-                                    when (s.sensorType) {
-                                        Sensor.TYPE_ACCELEROMETER -> accelSamples.add(Vec3(s.x, s.y, s.z))
-                                        Sensor.TYPE_GYROSCOPE -> gyroSamples.add(Vec3(s.x, s.y, s.z))
+                                if (container.sensorManager.isSensorAvailable(Sensor.TYPE_GYROSCOPE)) {
+                                    container.sensorManager.subscribe(
+                                        SensorSubscriptionRequest(id, "Calibration", Sensor.TYPE_GYROSCOPE, 50, isLabSession = true)
+                                    )
+                                }
+                                val collectJob = launch {
+                                    container.sensorManager.samples.collect { s ->
+                                        when (s.sensorType) {
+                                            Sensor.TYPE_ACCELEROMETER -> accelSamples.add(Vec3(s.x, s.y, s.z))
+                                            Sensor.TYPE_GYROSCOPE -> gyroSamples.add(Vec3(s.x, s.y, s.z))
+                                        }
                                     }
                                 }
-                            }
-                            delay(2200L)
-                            collectJob.cancel()
-                            container.sensorManager.unsubscribeAllForConsumer(id)
+                                delay(2200L)
+                                collectJob.cancel()
 
-                            val solved = MountingCalibrationSolver.solveStationaryCalibration(
-                                vehicleType = settings.vehicleType,
-                                mountType = selectedMount,
-                                accelSamples = accelSamples.toList(),
-                                gyroSamples = gyroSamples.toList(),
-                                timestampMs = System.currentTimeMillis()
-                            )
-                            container.settingsRepository.saveCalibration(solved)
-                            isCalibrating = false
+                                val solved = MountingCalibrationSolver.solveStationaryCalibration(
+                                    vehicleType = settings.vehicleType,
+                                    mountType = selectedMount,
+                                    accelSamples = accelSamples.toList(),
+                                    gyroSamples = gyroSamples.toList(),
+                                    timestampMs = System.currentTimeMillis()
+                                )
+                                container.settingsRepository.saveCalibration(solved)
+                            } finally {
+                                container.sensorManager.unsubscribeAllForConsumer(id)
+                                container.sensorFusionEngine.setCalibrationInProgress(false)
+                                isCalibrating = false
+                            }
                         }
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = palette.accent, contentColor = Color.Black),
@@ -275,15 +283,6 @@ fun SettingsScreen(
                         )
                     }
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf(AppThemeMode.DARK, AppThemeMode.DAYLIGHT, AppThemeMode.AMOLED).forEach { m ->
-                        FilterChip(
-                            selected = settings.themeMode == m,
-                            onClick = { scope.launch { container.settingsRepository.setThemeMode(m) } },
-                            label = { Text(m.name.lowercase().replaceFirstChar { it.uppercase() }) }
-                        )
-                    }
-                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -355,6 +354,8 @@ fun SettingsScreen(
                 }
             }
         }
+
+        BackupSettingsCard(container.backup)
 
         // 7. Attribution & Privacy
         RoadSenseCard(modifier = Modifier.fillMaxWidth()) {
