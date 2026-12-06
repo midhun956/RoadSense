@@ -1,8 +1,26 @@
+import java.util.Properties
+import java.net.URI
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.kotlin.serialization)
     alias(libs.plugins.ksp)
+}
+
+val localConfig = Properties().apply {
+    rootProject.file("local.properties").takeIf { it.isFile }?.inputStream()?.use { load(it) }
+}
+fun localSetting(name: String) =
+    providers.gradleProperty(name).orNull ?: localConfig.getProperty(name, "")
+val mapsKey = localSetting("ROADSENSE_MAPS_SDK_KEY").trim()
+val searchUrl = localSetting("ROADSENSE_SEARCH_URL").trim()
+if (searchUrl.isNotEmpty()) {
+    val uri = URI(searchUrl)
+    require(uri.scheme == "https" && uri.host != null && uri.userInfo == null &&
+        uri.query == null && uri.fragment == null && !uri.host.equals("nominatim.openstreetmap.org", true)) {
+        "ROADSENSE_SEARCH_URL must be the HTTPS search endpoint of your shared proxy."
+    }
 }
 
 android {
@@ -19,6 +37,9 @@ android {
         targetSdk = 36
         versionCode = 3
         versionName = "1.1.1"
+        manifestPlaceholders["mapsSdkKey"] = mapsKey
+        buildConfigField("boolean", "GOOGLE_MAP_CONFIGURED", mapsKey.isNotEmpty().toString())
+        buildConfigField("String", "SEARCH_URL", "\"$searchUrl\"")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -74,6 +95,7 @@ dependencies {
 
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.kotlinx.serialization.json)
+    implementation(libs.kotlinx.serialization.protobuf)
 
     implementation(libs.androidx.room.runtime)
     implementation(libs.androidx.room.ktx)
@@ -81,6 +103,7 @@ dependencies {
 
     implementation(libs.androidx.datastore.preferences)
     implementation(libs.maplibre.android)
+    implementation(libs.google.maps)
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
 
     testImplementation(libs.junit)

@@ -1,6 +1,9 @@
 package com.roadsense.app.ui.cockpit
 
 import android.content.res.Configuration
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -25,6 +28,7 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Explore
 import androidx.compose.material.icons.outlined.Fullscreen
 import androidx.compose.material.icons.outlined.FullscreenExit
@@ -32,6 +36,7 @@ import androidx.compose.material.icons.outlined.Landscape
 import androidx.compose.material.icons.outlined.MyLocation
 import androidx.compose.material.icons.outlined.Pause
 import androidx.compose.material.icons.outlined.PlayArrow
+import androidx.compose.material.icons.outlined.Remove
 import androidx.compose.material.icons.outlined.Route
 import androidx.compose.material.icons.outlined.Speed
 import androidx.compose.material.icons.outlined.Stop
@@ -44,7 +49,9 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -53,14 +60,19 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.roadsense.app.RoadSenseApp
+import com.roadsense.app.RoadSenseContainer
 import com.roadsense.app.core.model.ActiveRideStats
 import com.roadsense.app.core.model.AvailabilityState
 import com.roadsense.app.core.model.BasicGnssTelemetry
 import com.roadsense.app.core.model.CockpitMode
 import com.roadsense.app.core.model.GnssFixStatus
+import com.roadsense.app.core.model.GnssFreshness
 import com.roadsense.app.core.model.GnssState
 import com.roadsense.app.core.model.PowerHealthState
 import com.roadsense.app.core.model.RecordingState
@@ -73,6 +85,8 @@ import com.roadsense.app.data.prefs.UserSettings
 import com.roadsense.app.ui.components.CockpitStatusBar
 import com.roadsense.app.ui.components.RoadSenseCard
 import com.roadsense.app.ui.components.RoadSenseMapView
+import com.roadsense.app.ui.navigation.NavigationBottomEtaPill
+import com.roadsense.app.ui.navigation.NavigationTopOverlay
 import com.roadsense.app.ui.components.SpeedometerGauge
 import com.roadsense.app.ui.components.TelemetryCard
 import com.roadsense.app.ui.components.cardinalHeading
@@ -81,9 +95,11 @@ import com.roadsense.app.ui.theme.LocalRoadSensePalette
 import com.roadsense.app.ui.theme.RoadSenseColors
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 @Composable
 fun CockpitScreen(
+    onImportDestination: (String) -> Unit,
     mode: CockpitMode,
     onModeChange: (CockpitMode) -> Unit,
     settings: UserSettings,
@@ -102,7 +118,10 @@ fun CockpitScreen(
     onOpenPowerScreen: () -> Unit
 ) {
     val palette = LocalRoadSensePalette.current
+    val context = LocalContext.current
+    val container = remember(context) { (context.applicationContext as RoadSenseApp).container }
     val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
+    val navState by container.navigationEngine.uiState.collectAsStateWithLifecycle()
 
     val isMinimal = mode == CockpitMode.MINIMAL
     val bgColor = if (isMinimal) Color.Black else palette.background
@@ -150,10 +169,13 @@ fun CockpitScreen(
                     isLandscape = isLandscape
                 )
                 CockpitMode.ROAD -> RoadViewDashboard(
+                    onImportDestination = onImportDestination,
+                    container = container,
                     settings = settings,
                     gnss = gnss,
                     basicGnss = basicGnss,
                     dynamics = dynamics,
+                    navState = navState,
                     routePoints = routePoints,
                     allow3dMap = allow3dMap,
                     maxMapFps = maxMapFps
@@ -164,6 +186,7 @@ fun CockpitScreen(
                     basicGnss = basicGnss,
                     dynamics = dynamics,
                     rideStats = rideStats,
+                    navState = navState,
                     routePoints = routePoints,
                     allow3dMap = allow3dMap,
                     maxMapFps = maxMapFps,
@@ -466,18 +489,34 @@ private fun TelemetryCardGrid(
 
 @Composable
 private fun RoadViewDashboard(
+    onImportDestination: (String) -> Unit,
+    container: RoadSenseContainer,
     settings: UserSettings,
     gnss: GnssState,
     basicGnss: BasicGnssTelemetry = BasicGnssTelemetry(),
     dynamics: VehicleDynamicsState,
+    navState: com.roadsense.app.core.navigation.NavigationUiState,
     routePoints: List<Triple<Double, Double, RoadSurfaceQuality>>,
     allow3dMap: Boolean,
     maxMapFps: Int
 ) {
     val palette = LocalRoadSensePalette.current
     var is3d by remember(allow3dMap, settings.prefer3dMap) { mutableStateOf(allow3dMap && settings.prefer3dMap) }
-    var headingUp by remember { mutableStateOf(true) }
+    var headingUp by remember { mutableStateOf(false) }
     var follow by remember { mutableStateOf(true) }
+    var zoomCounter by remember { mutableIntStateOf(0) }
+    var zoomRequest by remember { mutableStateOf<Pair<Int, Double>?>(null) }
+    var recenterTrigger by remember { mutableIntStateOf(0) }
+    var overviewTrigger by remember { mutableIntStateOf(0) }
+    val hasGoogleKey by container.apiKeyVault.hasKey.collectAsStateWithLifecycle()
+
+    // Start guidance following the rider. The overview control explicitly pauses follow.
+    LaunchedEffect(navState.activeRoute?.destination) {
+        if (navState.activeRoute != null) {
+            follow = true
+            recenterTrigger++
+        }
+    }
 
     val isImperial = settings.unitSystem == UnitSystem.IMPERIAL
     val rawSpeedKmh = basicGnss.speedKmh.takeIf { basicGnss.freshness == com.roadsense.app.core.model.GnssFreshness.FRESH }
@@ -487,9 +526,12 @@ private fun RoadViewDashboard(
         RoadSenseMapView(
             latitude = gnss.latitude,
             longitude = gnss.longitude,
-            hasPosition = gnss.hasPosition && gnss.freshness == com.roadsense.app.core.model.GnssFreshness.FRESH,
-            bearingDeg = absoluteHeading(basicGnss, dynamics),
-            speedKmh = rawSpeedKmh,
+            hasPosition = gnss.hasPosition,
+            lastKnown = gnss.freshness != com.roadsense.app.core.model.GnssFreshness.FRESH,
+            fixTimeMs = gnss.elapsedRealtimeNanos / 1_000_000,
+            speedErrorKmh = gnss.speedAccuracyMps?.times(3.6f),
+            bearingDeg = gnss.bearingDeg.takeIf { gnss.hasBearing },
+            speedKmh = gnss.speedMs.takeIf { gnss.hasSpeed }?.times(3.6f),
             is3dEnabled = is3d,
             headingUp = headingUp,
             followVehicle = follow,
@@ -497,82 +539,152 @@ private fun RoadViewDashboard(
             maxFps = maxMapFps,
             accuracyM = gnss.accuracyM,
             routePoints = routePoints,
+            navRoute = navState.activeRoute,
+            nearbyPlaces = navState.nearbyPlaces,
+            googleIdleMap = settings.googleNavigationEnabled && hasGoogleKey && container.googleMapAvailable,
+            zoomRequest = zoomRequest,
+            recenterTrigger = recenterTrigger,
+            overviewTrigger = overviewTrigger,
             onUserMapInteraction = { follow = false },
             modifier = Modifier.fillMaxSize()
         )
 
-        // Floating Speed Instrument Card (Top-Left)
-        RoadSenseCard(
+        // Top Stack: Navigation Banner / Search + Floating Speed & Heading Cards (never overlaps)
+        Column(
             modifier = Modifier
-                .align(Alignment.TopStart)
-                .padding(16.dp)
+                .align(Alignment.TopCenter)
+                .fillMaxWidth()
         ) {
-            Column(
-                modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
-                horizontalAlignment = Alignment.CenterHorizontally
+            NavigationTopOverlay(
+                onImportDestination = onImportDestination,
+                container = container,
+                gnss = gnss,
+                settings = settings,
+                navState = navState
+            )
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.Top
             ) {
-                Text(
-                    text = speedVal?.toInt()?.toString() ?: "—",
-                    style = MaterialTheme.typography.displayMedium,
-                    color = palette.textPrimary
-                )
-                Text(
-                    text = if (isImperial) "mph" else "km/h",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = palette.textSecondary
-                )
+                // Floating Speed Instrument Card (Top-Left)
+                RoadSenseCard {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Text(
+                            text = speedVal?.toInt()?.toString() ?: "—",
+                            style = MaterialTheme.typography.displayMedium,
+                            color = palette.textPrimary
+                        )
+                        Text(
+                            text = if (isImperial) "mph" else "km/h",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = palette.textSecondary
+                        )
+                        GpsFixIndicator(gnss, isImperial)
+                    }
+                }
+
+                // Compass / Heading-Up Toggle (Top-Right) — always active, even during navigation or when stationary
+                RoadSenseCard(onClick = {
+                    headingUp = !headingUp
+                    follow = true
+                }) {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Explore,
+                            contentDescription = "Heading mode",
+                            tint = if (headingUp) palette.accent else palette.textPrimary,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Text(
+                            text = if (headingUp) "HDG" else "N",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = palette.textPrimary
+                        )
+                    }
+                }
             }
         }
 
-        // Compass / Heading-Up Toggle (Top-Right)
-        RoadSenseCard(
-            onClick = { headingUp = !headingUp },
-            modifier = Modifier
-                .align(Alignment.TopEnd)
-                .padding(16.dp)
-        ) {
-            Column(
-                modifier = Modifier.padding(10.dp),
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-                Icon(
-                    imageVector = Icons.Outlined.Explore,
-                    contentDescription = "Heading mode",
-                    tint = palette.accent,
-                    modifier = Modifier.size(22.dp)
-                )
-                Text(
-                    text = if (headingUp) "HDG" else "N",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = palette.textPrimary
-                )
-            }
-        }
-
-        // 2D/3D + Recenter Controls (Bottom-Right)
+        // Smooth Zoom +/- + Route Overview + 2D/3D + Recenter Controls (Bottom-Right)
         Column(
             modifier = Modifier
                 .align(Alignment.BottomEnd)
                 .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
         ) {
+            RoadSenseCard(onClick = {
+                zoomCounter++
+                zoomRequest = zoomCounter to 1.0
+            }) {
+                Icon(
+                    imageVector = Icons.Outlined.Add,
+                    contentDescription = "Zoom in",
+                    tint = palette.textPrimary,
+                    modifier = Modifier.padding(11.dp).size(20.dp)
+                )
+            }
+            RoadSenseCard(onClick = {
+                zoomCounter++
+                zoomRequest = zoomCounter to -1.0
+            }) {
+                Icon(
+                    imageVector = Icons.Outlined.Remove,
+                    contentDescription = "Zoom out",
+                    tint = palette.textPrimary,
+                    modifier = Modifier.padding(11.dp).size(20.dp)
+                )
+            }
+            if (navState.activeRoute != null) {
+                RoadSenseCard(onClick = {
+                    follow = false
+                    overviewTrigger++
+                }) {
+                    Icon(
+                        imageVector = Icons.Outlined.Route,
+                        contentDescription = "Route overview",
+                        tint = palette.accent,
+                        modifier = Modifier.padding(11.dp).size(20.dp)
+                    )
+                }
+            }
             RoadSenseCard(onClick = { is3d = !is3d }) {
                 Text(
                     text = if (is3d) "3D" else "2D",
                     style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                     color = palette.accent,
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                    modifier = Modifier.padding(horizontal = 13.dp, vertical = 9.dp)
                 )
             }
-            RoadSenseCard(onClick = { follow = true }) {
+            RoadSenseCard(onClick = {
+                follow = true
+                recenterTrigger++
+            }) {
                 Icon(
                     imageVector = Icons.Outlined.MyLocation,
-                    contentDescription = "Recenter",
-                    tint = palette.textPrimary,
-                    modifier = Modifier.padding(12.dp).size(22.dp)
+                    contentDescription = if (follow) "Recenter on vehicle" else "Resume following vehicle",
+                    tint = if (follow) palette.accent else palette.textPrimary,
+                    modifier = Modifier.padding(11.dp).size(22.dp)
                 )
             }
         }
+
+        NavigationBottomEtaPill(
+            navState = navState,
+            unitSystem = settings.unitSystem,
+            onStop = { container.navigationEngine.stopNavigation() },
+            modifier = Modifier.align(Alignment.BottomStart).padding(end = 76.dp)
+        )
     }
 }
 
@@ -583,6 +695,7 @@ private fun HybridDashboard(
     basicGnss: BasicGnssTelemetry = BasicGnssTelemetry(),
     dynamics: VehicleDynamicsState,
     rideStats: ActiveRideStats,
+    navState: com.roadsense.app.core.navigation.NavigationUiState = com.roadsense.app.core.navigation.NavigationUiState(),
     routePoints: List<Triple<Double, Double, RoadSurfaceQuality>>,
     allow3dMap: Boolean,
     maxMapFps: Int,
@@ -666,9 +779,12 @@ private fun HybridDashboard(
             RoadSenseMapView(
                 latitude = gnss.latitude,
                 longitude = gnss.longitude,
-                hasPosition = gnss.hasPosition && gnss.freshness == com.roadsense.app.core.model.GnssFreshness.FRESH,
-                bearingDeg = headingDeg,
-                speedKmh = rawSpeedKmh,
+                hasPosition = gnss.hasPosition,
+                lastKnown = gnss.freshness != com.roadsense.app.core.model.GnssFreshness.FRESH,
+                fixTimeMs = gnss.elapsedRealtimeNanos / 1_000_000,
+                speedErrorKmh = gnss.speedAccuracyMps?.times(3.6f),
+                bearingDeg = gnss.bearingDeg.takeIf { gnss.hasBearing },
+                speedKmh = gnss.speedMs.takeIf { gnss.hasSpeed }?.times(3.6f),
                 is3dEnabled = allow3dMap && settings.prefer3dMap,
                 headingUp = true,
                 followVehicle = true,
@@ -676,6 +792,9 @@ private fun HybridDashboard(
                 maxFps = maxMapFps,
                 accuracyM = gnss.accuracyM,
                 routePoints = routePoints,
+                navRoute = navState.activeRoute,
+                nearbyPlaces = navState.nearbyPlaces,
+                googleIdleMap = settings.googleNavigationEnabled && navState.nearbyPlaces.isNotEmpty(),
                 modifier = Modifier
                     .weight(0.58f)
                     .fillMaxHeight()
@@ -698,9 +817,12 @@ private fun HybridDashboard(
                 RoadSenseMapView(
                     latitude = gnss.latitude,
                     longitude = gnss.longitude,
-                    hasPosition = gnss.hasPosition && gnss.freshness == com.roadsense.app.core.model.GnssFreshness.FRESH,
-                    bearingDeg = headingDeg,
-                    speedKmh = rawSpeedKmh,
+                    hasPosition = gnss.hasPosition,
+                    lastKnown = gnss.freshness != com.roadsense.app.core.model.GnssFreshness.FRESH,
+                    fixTimeMs = gnss.elapsedRealtimeNanos / 1_000_000,
+                    speedErrorKmh = gnss.speedAccuracyMps?.times(3.6f),
+                    bearingDeg = gnss.bearingDeg.takeIf { gnss.hasBearing },
+                    speedKmh = gnss.speedMs.takeIf { gnss.hasSpeed }?.times(3.6f),
                     is3dEnabled = allow3dMap && settings.prefer3dMap,
                     headingUp = true,
                     followVehicle = true,
@@ -708,6 +830,9 @@ private fun HybridDashboard(
                     maxFps = maxMapFps,
                     accuracyM = gnss.accuracyM,
                     routePoints = routePoints,
+                    navRoute = navState.activeRoute,
+                    nearbyPlaces = navState.nearbyPlaces,
+                    googleIdleMap = settings.googleNavigationEnabled && navState.nearbyPlaces.isNotEmpty(),
                     modifier = Modifier.fillMaxSize()
                 )
                 RoadSenseCard(modifier = Modifier.align(Alignment.TopStart).padding(12.dp)) {
@@ -926,9 +1051,19 @@ private fun RideControlBar(
 ) {
     val palette = LocalRoadSensePalette.current
     val btnHeight = if (isCompact) 42.dp else 54.dp
+    var lastTapMonoMs by remember { mutableStateOf(0L) }
+
+    fun guardTap(action: () -> Unit) {
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now - lastTapMonoMs >= 900L) {
+            lastTapMonoMs = now
+            action()
+        }
+    }
+
     if (recordingState == RecordingState.IDLE) {
         Button(
-            onClick = onStart,
+            onClick = { guardTap(onStart) },
             colors = ButtonDefaults.buttonColors(
                 containerColor = palette.accent,
                 contentColor = Color.Black
@@ -942,12 +1077,14 @@ private fun RideControlBar(
         }
     } else {
         val activeHeight = if (isCompact) 42.dp else 52.dp
+        val isTransitioning = recordingState == RecordingState.STARTING || recordingState == RecordingState.STOPPING
         Row(
             modifier = modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Button(
-                onClick = onPauseResume,
+                onClick = { guardTap(onPauseResume) },
+                enabled = !isTransitioning,
                 colors = ButtonDefaults.buttonColors(
                     containerColor = palette.surfaceElevated,
                     contentColor = palette.textPrimary
@@ -963,7 +1100,8 @@ private fun RideControlBar(
                 Text(if (recordingState == RecordingState.RECORDING) "Pause" else "Resume")
             }
             Button(
-                onClick = onStop,
+                onClick = { guardTap(onStop) },
+                enabled = !isTransitioning,
                 colors = ButtonDefaults.buttonColors(
                     containerColor = palette.accent,
                     contentColor = Color.Black
@@ -991,6 +1129,40 @@ private fun availabilityLabel(state: AvailabilityState): String = when (state) {
     else -> "Unavailable"
 }
 
+
+@Composable
+private fun GpsFixIndicator(gnss: GnssState, imperial: Boolean) {
+    val palette = LocalRoadSensePalette.current
+    val live = gnss.hasPosition && gnss.freshness == GnssFreshness.FRESH
+    val pulse = remember { Animatable(0f) }
+    LaunchedEffect(gnss.elapsedRealtimeNanos, live) {
+        if (live) {
+            pulse.snapTo(1f)
+            pulse.animateTo(0f, tween(420))
+        } else pulse.snapTo(0f)
+    }
+    val color = if (live) palette.normal else palette.warning
+    val label = when {
+        live && gnss.accuracyM.isFinite() && gnss.accuracyM > 0 -> {
+            val distance = if (imperial) gnss.accuracyM * 3.28084f else gnss.accuracyM
+            "GPS ±${distance.roundToInt()} ${if (imperial) "ft" else "m"}"
+        }
+        live -> "GPS live"
+        gnss.freshness == GnssFreshness.STALE -> "Last known"
+        gnss.fixStatus == GnssFixStatus.DISABLED -> "Location off"
+        gnss.fixStatus == GnssFixStatus.NO_PERMISSION -> "Location permission needed"
+        gnss.freshness == GnssFreshness.LOST -> "GPS lost"
+        else -> "Locating…"
+    }
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        Canvas(Modifier.size(12.dp)) {
+            val intensity = pulse.value
+            drawCircle(color.copy(alpha = intensity * 0.35f), radius = size.minDimension * (0.5f - intensity * 0.22f))
+            drawCircle(color, radius = size.minDimension * 0.22f)
+        }
+        Text(label, style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)
+    }
+}
 
 private fun absoluteHeading(basic: BasicGnssTelemetry, dynamics: VehicleDynamicsState): Float? {
     val course = basic.courseDeg.takeIf {

@@ -355,6 +355,8 @@ fun SettingsScreen(
             }
         }
 
+        GoogleNavigationSettingsCard(container, settings)
+
         BackupSettingsCard(container.backup)
 
         // 7. Attribution & Privacy
@@ -362,7 +364,7 @@ fun SettingsScreen(
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text("PRIVACY & LICENCES", style = MaterialTheme.typography.labelSmall, color = palette.accent)
                 Text(
-                    text = "RoadSense is 100% offline-first with zero ads, trackers, or accounts. Map requests are sent only to ${OpenFreeMapConfig.LIBERTY_STYLE_URL} when viewing maps.",
+                    text = "Ride recording works offline. Online maps, destination searches and route requests contact the selected map, search and routing providers.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = palette.textSecondary
                 )
@@ -371,6 +373,8 @@ fun SettingsScreen(
                     style = MaterialTheme.typography.labelSmall,
                     color = palette.textSecondary
                 )
+                Text("Offline locality index adapted from GeoNames (geonames.org), CC BY 4.0 · creativecommons.org/licenses/by/4.0",
+                    style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)
             }
         }
     }

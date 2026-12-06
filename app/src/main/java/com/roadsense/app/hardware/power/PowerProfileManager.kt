@@ -120,7 +120,7 @@ class PowerProfileManager(private val context: Context) {
         if (s.thermalLevel == ThermalLevel.SEVERE) return 5_000L to 15f
         return when (s.powerProfile) {
             PowerProfile.BATTERY_SAVER -> 1_500L to 5f
-            PowerProfile.BALANCED -> if (isStationary) 3_000L to 3f else 1_000L to 0f
+            PowerProfile.BALANCED -> if (isStationary) 3_000L to 0f else 1_000L to 0f
             PowerProfile.MAXIMUM_PRECISION -> 500L to 0f
         }
     }

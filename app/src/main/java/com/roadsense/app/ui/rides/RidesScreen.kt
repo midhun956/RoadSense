@@ -370,6 +370,8 @@ private fun RideDetailView(
                     latitude = selectedPoint.lat,
                     longitude = selectedPoint.lon,
                     hasPosition = true,
+                    replay = true,
+                    fixTimeMs = selectedPoint.timestampMs,
                     bearingDeg = selectedPoint.bearingDeg.takeUnless { selectedPoint.bearingMeasured == false },
                     speedKmh = selectedPoint.speedMs.takeUnless { selectedPoint.speedMeasured == false }?.times(3.6f),
                     is3dEnabled = false,

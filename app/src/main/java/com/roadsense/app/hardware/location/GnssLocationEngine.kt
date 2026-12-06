@@ -83,6 +83,7 @@ class GnssLocationEngine(
     private val consumers = CopyOnWriteArraySet<String>()
     @Volatile private var isListening = false
     @Volatile private var lastFixElapsedNanos = 0L
+    @Volatile private var lastGpsFixElapsedNanos = 0L
     @Volatile var droppedSampleCount = 0L
         private set
     private var currentIntervalMs = 1000L
@@ -103,7 +104,11 @@ class GnssLocationEngine(
     val locationSamples: SharedFlow<GnssLocationSample> = _locationSamples.asSharedFlow()
 
     private val locationListener = LocationListener { location ->
-        onNewLocation(location)
+        onNewLocation(location, isPrimaryGps = true)
+    }
+
+    private val fallbackLocationListener = LocationListener { location ->
+        onNewLocation(location, isPrimaryGps = false)
     }
 
     private val gnssStatusCallback = object : GnssStatus.Callback() {
@@ -154,7 +159,9 @@ class GnssLocationEngine(
             stopUpdates()
             return
         }
-        if (!locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
+        val gpsEnabled = runCatching { locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER) }.getOrDefault(false)
+        val netEnabled = runCatching { locationManager.isProviderEnabled(LocationManager.NETWORK_PROVIDER) }.getOrDefault(false)
+        if (!gpsEnabled && !netEnabled) {
             _gnssState.update { it.copy(fixStatus = GnssFixStatus.DISABLED, freshness = GnssFreshness.UNAVAILABLE) }
             _basicTelemetry.value = BasicGnssTelemetry(
                 speedAvailability = AvailabilityState.UNAVAILABLE,
@@ -177,12 +184,47 @@ class GnssLocationEngine(
         currentIntervalMs = intervalMs
         currentMinDistM = minDistM
         isListening = true
+        isStationaryThrottled = false
+        stationarySinceElapsedMs = 0L
         lastFixElapsedNanos = 0L
+        lastGpsFixElapsedNanos = 0L
         _gnssState.update { it.copy(fixStatus = GnssFixStatus.SEARCHING, freshness = GnssFreshness.ACQUIRING) }
 
+        seedLastKnownLocation()
         requestUpdates(intervalMs, minDistM)
         runCatching { locationManager.registerGnssStatusCallback(gnssStatusCallback, null) }
         startWatchdog()
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun seedLastKnownLocation() {
+        val providers = buildList {
+            add(LocationManager.GPS_PROVIDER)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) add(LocationManager.FUSED_PROVIDER)
+            add(LocationManager.NETWORK_PROVIDER)
+        }
+        val nowNanos = SystemClock.elapsedRealtimeNanos()
+        val best = providers.mapNotNull { p ->
+            runCatching { locationManager.getLastKnownLocation(p) }.getOrNull()
+        }.filter { loc ->
+            val ageSec = (nowNanos - loc.elapsedRealtimeNanos) / 1_000_000_000L
+            ageSec in 0L..600L && loc.latitude in -90.0..90.0 && loc.longitude in -180.0..180.0
+        }.maxByOrNull { it.elapsedRealtimeNanos }
+
+        if (best != null) {
+            _gnssState.update {
+                it.copy(
+                    fixStatus = GnssFixStatus.FIX_2D,
+                    freshness = GnssFreshness.STALE,
+                    latitude = best.latitude,
+                    longitude = best.longitude,
+                    hasPosition = true,
+                    elapsedRealtimeNanos = best.elapsedRealtimeNanos,
+                    sampleAgeMs = (nowNanos - best.elapsedRealtimeNanos) / 1_000_000L,
+                    accuracyM = if (best.hasAccuracy()) best.accuracy else 50f
+                )
+            }
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -190,9 +232,25 @@ class GnssLocationEngine(
         currentIntervalMs = intervalMs
         currentMinDistM = minDistM
         runCatching {
-            locationManager.requestLocationUpdates(
-                LocationManager.GPS_PROVIDER, intervalMs, minDistM, locationListener, Looper.getMainLooper()
-            )
+            if (locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
+                locationManager.requestLocationUpdates(
+                    LocationManager.GPS_PROVIDER, intervalMs, minDistM, locationListener, Looper.getMainLooper()
+                )
+            }
+        }
+        val fallbackProvider = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            locationManager.allProviders.contains(LocationManager.FUSED_PROVIDER)
+        ) {
+            LocationManager.FUSED_PROVIDER
+        } else {
+            LocationManager.NETWORK_PROVIDER
+        }
+        runCatching {
+            if (locationManager.isProviderEnabled(fallbackProvider)) {
+                locationManager.requestLocationUpdates(
+                    fallbackProvider, maxOf(intervalMs, 2000L), minDistM, fallbackLocationListener, Looper.getMainLooper()
+                )
+            }
         }
     }
 
@@ -210,6 +268,7 @@ class GnssLocationEngine(
         watchdogJob?.cancel()
         watchdogJob = null
         runCatching { locationManager.removeUpdates(locationListener) }
+        runCatching { locationManager.removeUpdates(fallbackLocationListener) }
         runCatching { locationManager.unregisterGnssStatusCallback(gnssStatusCallback) }
     }
 
@@ -218,11 +277,11 @@ class GnssLocationEngine(
         watchdogJob = scope.launch(Dispatchers.Main.immediate) {
             while (isListening) {
                 delay(1_000L)
-                val lastNanos = lastFixElapsedNanos
+                val lastNanos = lastFixElapsedNanos.takeIf { it > 0 } ?: _gnssState.value.elapsedRealtimeNanos
                 if (lastNanos == 0L) continue
                 val ageMs = ((SystemClock.elapsedRealtimeNanos() - lastNanos) / 1_000_000L).coerceAtLeast(0L)
                 when {
-                    ageMs >= LOST_THRESHOLD_MS -> {
+                    ageMs >= maxOf(LOST_THRESHOLD_MS, currentIntervalMs * 2 + 1_000L) -> {
                         _gnssState.update {
                             it.copy(
                                 fixStatus = GnssFixStatus.LOST,
@@ -265,16 +324,23 @@ class GnssLocationEngine(
     }
 
     @Synchronized
-    private fun onNewLocation(loc: Location) {
+    private fun onNewLocation(loc: Location, isPrimaryGps: Boolean) {
         if (!isListening) return
         if (loc.latitude !in -90.0..90.0 || loc.longitude !in -180.0..180.0) return
         val fixNanos = loc.elapsedRealtimeNanos
+        val nowNanos = SystemClock.elapsedRealtimeNanos()
         // Deduplicate identical or out-of-order fixes
-        if (SystemClock.elapsedRealtimeNanos() - fixNanos !in 0L..STALE_THRESHOLD_MS * 1_000_000L || fixNanos <= lastFixElapsedNanos) return
+        if (nowNanos - fixNanos !in 0L..STALE_THRESHOLD_MS * 1_000_000L || fixNanos <= lastFixElapsedNanos) return
+        // Prefer primary GPS whenever a fresh GPS fix arrived within STALE_THRESHOLD_MS
+        if (!isPrimaryGps && lastGpsFixElapsedNanos > 0L && (nowNanos - lastGpsFixElapsedNanos) < STALE_THRESHOLD_MS * 1_000_000L) {
+            return
+        }
         val horizAcc = if (loc.hasAccuracy()) loc.accuracy else 999f
         if (horizAcc !in 0f..MAX_ACCEPTED_ACCURACY_M) return
 
-        lastFixElapsedNanos = fixNanos
+        if (isPrimaryGps) {
+            lastGpsFixElapsedNanos = fixNanos
+        }
         val fix = if (loc.hasAltitude()) GnssFixStatus.FIX_3D else GnssFixStatus.FIX_2D
         val speedAcc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && loc.hasSpeedAccuracy()) {
             loc.speedAccuracyMetersPerSecond.takeIf { it.isFinite() && it >= 0f }

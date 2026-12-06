@@ -5,11 +5,16 @@ import androidx.room.Room
 import com.roadsense.app.core.altitude.AltitudeEstimator
 import com.roadsense.app.core.diagnostics.DiagnosticRecorder
 import com.roadsense.app.core.fusion.SensorFusionEngine
+import com.roadsense.app.core.navigation.FreeOsmRoutingClient
+import com.roadsense.app.core.navigation.GoogleRoutesAndPlacesClient
+import com.roadsense.app.core.navigation.NavigationEngine
 import com.roadsense.app.core.perf.PerformanceLabEngine
 import com.roadsense.app.core.road.RoadIntelligenceEngine
 import com.roadsense.app.data.backup.RoadSenseBackup
 import com.roadsense.app.data.db.RoadSenseDatabase
 import com.roadsense.app.data.prefs.SettingsRepository
+import com.roadsense.app.data.security.ApiKeyVault
+import com.roadsense.app.data.security.ApiUsageTracker
 import com.roadsense.app.hardware.inspector.HardwareInspector
 import com.roadsense.app.hardware.location.GnssLocationEngine
 import com.roadsense.app.hardware.power.PowerProfileManager
@@ -30,6 +35,16 @@ class RoadSenseContainer(application: Application) {
     val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     val settingsRepository = SettingsRepository(application)
+    val apiKeyVault = ApiKeyVault(application)
+    val apiUsageTracker = ApiUsageTracker(application)
+    val freeOsmClient by lazy { FreeOsmRoutingClient(application) }
+    val googleMapAvailable by lazy {
+        BuildConfig.GOOGLE_MAP_CONFIGURED &&
+            com.google.android.gms.common.GoogleApiAvailability.getInstance()
+                .isGooglePlayServicesAvailable(application) == com.google.android.gms.common.ConnectionResult.SUCCESS
+    }
+    val googleRoutesClient by lazy { GoogleRoutesAndPlacesClient(application, apiKeyVault, apiUsageTracker) }
+    val navigationEngine by lazy { NavigationEngine(googleRoutesClient, gnssEngine, appScope, freeOsmClient) }
     val powerProfileManager = PowerProfileManager(application).apply { startMonitoring() }
     val sensorManager = CentralizedSensorManager(application, powerProfileManager)
     val altitudeEstimator = AltitudeEstimator(application)

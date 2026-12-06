@@ -123,10 +123,23 @@ The APK will be output to `app/build/outputs/apk/debug/app-debug.apk`.
 ## Map Attribution & Privacy
 
 - Map tiles are provided by **OpenFreeMap** using **OpenStreetMap** data (**© OpenFreeMap © OpenStreetMap contributors**).
-- Online map requests communicate only the viewed map area to OpenFreeMap. All telemetry, road quality analysis, and ride recording work **100% offline**.
+- Free search suggests towns and recent destinations on-device as you type. With a location fix, it also searches nearby OpenFreeMap tiles for business names and lists matching places by distance. Tap Search to check a wider area and include address and settlement results. Category buttons find nearby mapped points of interest. OSRM receives the selected start and destination. Navigation marks the drivable endpoint and shows its distance from the selected point when they are at least 50 metres apart. Telemetry, road quality analysis, and ride recording work offline.
+- The offline locality index adapts the GeoNames populated-place and administrative region extracts under CC BY 4.0. To refresh it, run `python tools/build_town_index.py cities500.zip admin1CodesASCII.txt app/src/main/assets/towns-v1.db.gz` and change the local database filename for the updated release. [GeoNames data](https://download.geonames.org/export/dump/) · [License](https://creativecommons.org/licenses/by/4.0/)
 - Offline region downloads respect OpenFreeMap's Terms of Service (`<= 3,000` tiles and `<= 50 MB` per download).
 
 ---
+
+## Optional navigation services
+
+The default build uses Android place search, OSRM and MapLibre. It needs no RoadSense server or Google credential.
+
+For a shop outside your current area, enter its name followed by the town and tap **Search**. For example, `Centreal Bazaar, Pala, Kerala` searches around the specified town. Distances in the results are measured from your location when available.
+
+To navigate to a Google Maps pin, open the place in Google Maps, tap **Share**, and choose **RoadSense**. You can also copy a Maps link or latitude and longitude, open **Search places** in Road view, and tap the clipboard icon. Review the destination and choose **Start route** or **Replace route**. RoadSense reads coordinates locally. Short links and links that identify a business by its Google Maps ID need internet access. RoadSense checks the place ID before showing the pin. If Google does not supply a verifiable pin, you can paste coordinates in the import dialog or enter the Plus Code and town in Road search.
+
+**Google map display.** To build with Google map display, set `ROADSENSE_MAPS_SDK_KEY` in the ignored `local.properties` file or a private Gradle property. Enable the Maps SDK for Android for this key and restrict it to that API, the app's package and its signing certificate. The SDK reads the key from the APK manifest. Map loads from installations of that build use the key owner's project. A rider who enables Google navigation supplies a separate Routes and Places key in Settings. Google routes and POIs use Google Maps. OSRM routes use MapLibre. [Google Maps SDK setup](https://developers.google.com/maps/documentation/android-sdk/config)
+
+**Optional shared OpenStreetMap search.** Run `node server/search-proxy.mjs` with Node 22+ on one host, behind an HTTPS reverse proxy. It listens on loopback port 8080 (`PORT` overrides it). Set `ROADSENSE_SEARCH_URL=https://your-host.example/search` in the app's local build properties. Keep one running instance for the entire app. It coalesces identical requests, caches up to 1,024 results for an hour, and spaces upstream requests at least one second apart. An uncached search that arrives while the service is busy receives HTTP 429. Configure access logs to omit queries and location bias. To change geocoders without releasing another APK, set the server's `NOMINATIM_SEARCH_URL` to a compatible endpoint and restart it. The public endpoint is intended for moderate use and limits combined application traffic. [Nominatim usage policy](https://operations.osmfoundation.org/policies/nominatim/)
 
 ## Disclaimer
 

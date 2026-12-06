@@ -17,6 +17,7 @@ import com.roadsense.app.core.model.RecordingConfig
 import com.roadsense.app.core.model.TelemetryCardType
 import com.roadsense.app.core.model.UnitSystem
 import com.roadsense.app.core.model.VehicleType
+import com.roadsense.app.core.navigation.PlaceSuggestion
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import kotlinx.serialization.Serializable
@@ -48,6 +49,8 @@ data class UserSettings(
     ),
     val calibration: MountingCalibration = MountingCalibration(),
     val preferredAltitudeReference: AltitudeReferenceSystem = AltitudeReferenceSystem.MSL_ORTHOMETRIC,
+    val googleNavigationEnabled: Boolean = false,
+    val googleDisclosureAccepted: Boolean = false,
     @Transient val customTileKeyOrUrl: String = ""
 )
 
@@ -67,6 +70,9 @@ class SettingsRepository(private val context: Context) {
         val TELEMETRY_CARDS = stringSetPreferencesKey("telemetry_cards")
         val CALIBRATION_JSON = stringPreferencesKey("calibration_json")
         val ALTITUDE_REF_PREF = stringPreferencesKey("altitude_ref_pref")
+        val GOOGLE_NAV_ENABLED = booleanPreferencesKey("google_nav_enabled")
+        val GOOGLE_DISCLOSURE_ACCEPTED = booleanPreferencesKey("google_disclosure_accepted")
+        val RECENT_SEARCHES_JSON = stringPreferencesKey("recent_searches_json")
         val CUSTOM_TILE_KEY_OR_URL = stringPreferencesKey("custom_tile_key_or_url")
     }
 
@@ -100,6 +106,8 @@ class SettingsRepository(private val context: Context) {
             enabledTelemetryCards = cards,
             calibration = calibration,
             preferredAltitudeReference = enumOrDefault(prefs[Keys.ALTITUDE_REF_PREF], defaultSettings.preferredAltitudeReference),
+            googleNavigationEnabled = prefs[Keys.GOOGLE_NAV_ENABLED] ?: defaultSettings.googleNavigationEnabled,
+            googleDisclosureAccepted = prefs[Keys.GOOGLE_DISCLOSURE_ACCEPTED] ?: defaultSettings.googleDisclosureAccepted,
             customTileKeyOrUrl = prefs[Keys.CUSTOM_TILE_KEY_OR_URL] ?: ""
         )
     }
@@ -160,6 +168,45 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setPreferredAltitudeReference(ref: AltitudeReferenceSystem) {
         context.dataStore.edit { it[Keys.ALTITUDE_REF_PREF] = ref.name }
+    }
+
+    suspend fun setGoogleNavigationEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.GOOGLE_NAV_ENABLED] = enabled }
+    }
+
+    suspend fun setGoogleDisclosureAccepted(accepted: Boolean) {
+        context.dataStore.edit { it[Keys.GOOGLE_DISCLOSURE_ACCEPTED] = accepted }
+    }
+
+    val recentSearches: Flow<List<PlaceSuggestion>> = context.dataStore.data.map { prefs ->
+        val raw = prefs[Keys.RECENT_SEARCHES_JSON] ?: return@map emptyList()
+        runCatching { json.decodeFromString<List<PlaceSuggestion>>(raw) }.getOrDefault(emptyList())
+    }
+
+    suspend fun addRecentSearch(place: PlaceSuggestion) {
+        context.dataStore.edit { prefs ->
+            val cur = prefs[Keys.RECENT_SEARCHES_JSON]?.let { raw ->
+                runCatching { json.decodeFromString<List<PlaceSuggestion>>(raw) }.getOrDefault(emptyList())
+            } ?: emptyList()
+            val updated = (listOf(place) + cur.filterNot {
+                it.placeId == place.placeId || (it.primaryText.equals(place.primaryText, ignoreCase = true) &&
+                    it.lat == place.lat && it.lon == place.lon)
+            }).take(12)
+            prefs[Keys.RECENT_SEARCHES_JSON] = json.encodeToString(updated)
+        }
+    }
+
+    suspend fun removeRecentSearch(placeId: String) {
+        context.dataStore.edit { prefs ->
+            val cur = prefs[Keys.RECENT_SEARCHES_JSON]?.let { raw ->
+                runCatching { json.decodeFromString<List<PlaceSuggestion>>(raw) }.getOrDefault(emptyList())
+            } ?: emptyList()
+            prefs[Keys.RECENT_SEARCHES_JSON] = json.encodeToString(cur.filterNot { it.placeId == placeId })
+        }
+    }
+
+    suspend fun clearSearchHistory() {
+        context.dataStore.edit { it.remove(Keys.RECENT_SEARCHES_JSON) }
     }
 
     suspend fun setCustomTileKeyOrUrl(value: String) {

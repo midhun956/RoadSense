@@ -47,6 +47,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -67,6 +68,11 @@ import com.roadsense.app.data.prefs.UserSettings
 import com.roadsense.app.service.RideRecordingService
 import com.roadsense.app.ui.cockpit.CockpitScreen
 import com.roadsense.app.ui.lab.LabScreen
+import com.roadsense.app.ui.navigation.ImportDestinationDialog
+import com.roadsense.app.core.navigation.PlaceSuggestion
+import com.roadsense.app.core.navigation.SharedDestination
+import com.roadsense.app.core.navigation.NavigationStatus
+import com.roadsense.app.core.model.VehicleType
 import com.roadsense.app.ui.rides.RidesScreen
 import com.roadsense.app.ui.road.RoadScreen
 import com.roadsense.app.ui.settings.SettingsScreen
@@ -82,8 +88,46 @@ enum class RoadSenseTab(val label: String, val icon: ImageVector) {
 }
 
 class MainActivity : ComponentActivity() {
+    private var pendingDestination by mutableStateOf<String?>(null)
+    private var importVersion by mutableStateOf(0)
+
+    private fun openImport(text: String) {
+        pendingDestination = text.take(SharedDestination.MAX_LENGTH + 1)
+        importVersion++
+    }
+
+    private fun receiveDestination(source: Intent) {
+        val text = when (source.action) {
+            Intent.ACTION_SEND -> if (source.type?.startsWith("text/") == true) {
+                source.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
+                    ?: source.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.let { it.text?.toString() ?: it.uri?.toString() }
+            } else null
+            Intent.ACTION_VIEW -> source.dataString?.takeIf { it.startsWith("geo:", true) }
+            else -> null
+        }
+        text?.let(::openImport)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        receiveDestination(intent)
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putString("pendingDestination", pendingDestination)
+        outState.putInt("importVersion", importVersion)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (savedInstanceState != null) {
+            pendingDestination = savedInstanceState.getString("pendingDestination")
+            importVersion = savedInstanceState.getInt("importVersion")
+        } else if (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0) {
+            receiveDestination(intent)
+        }
         enableEdgeToEdge()
         val container = (application as RoadSenseApp).container
 
@@ -175,13 +219,20 @@ class MainActivity : ComponentActivity() {
                 permissionLauncher.launch(perms)
             }
 
-            // Demand-based sensor activation: Minimal & Pocket Basic use GNSS ONLY (0 motion sensors)
+            // Keep GNSS active across all UI tabs/modes while app is in foreground so switching screens never drops GPS lock
             val lifecycleState by androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle.currentStateFlow.collectAsState()
             val foreground = lifecycleState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)
-            DisposableEffect(currentTab, cockpitMode, settings.calibration.mountType, settings.recordingConfig, foreground, permissionResult) {
+            DisposableEffect(foreground, permissionResult) {
+                val fgId = "AppForeground"
+                if (foreground) container.gnssEngine.addConsumer(fgId)
+                onDispose {
+                    if (foreground) container.gnssEngine.removeConsumer(fgId)
+                }
+            }
+
+            // Demand-based motion sensor activation: Minimal & Pocket Basic use GNSS ONLY (0 motion sensors)
+            DisposableEffect(currentTab, cockpitMode, settings.calibration.mountType, settings.recordingConfig, foreground) {
                 val uiId = "UiCockpit"
-                val needsLocation = foreground && currentTab in setOf(RoadSenseTab.COCKPIT, RoadSenseTab.ROAD)
-                if (needsLocation) container.gnssEngine.addConsumer(uiId)
                 val isFixedMount = settings.calibration.mountType != MountType.POCKET &&
                     settings.recordingConfig == RecordingConfig.FIXED_MOUNT
                 val needsMotion = foreground && currentTab == RoadSenseTab.COCKPIT &&
@@ -191,7 +242,6 @@ class MainActivity : ComponentActivity() {
                     container.sensorFusionEngine.start(uiId)
                 }
                 onDispose {
-                    if (needsLocation) container.gnssEngine.removeConsumer(uiId)
                     if (needsMotion) {
                         container.sensorFusionEngine.stop(uiId)
                     }
@@ -283,6 +333,7 @@ class MainActivity : ComponentActivity() {
                                 val roadSummary by container.roadIntelligenceEngine.summary.collectAsStateWithLifecycle()
                                 val liveDynamics = dynamics.copy(roadSurface = roadSummary.currentSurface)
                                 CockpitScreen(
+                                    onImportDestination = ::openImport,
                                     mode = cockpitMode,
                                     onModeChange = { cockpitMode = it },
                                     settings = settings,
@@ -363,7 +414,30 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                interruptedRide?.let { unfinished ->
+                pendingDestination?.let { shared -> key(importVersion) {
+                    val origin by container.gnssEngine.gnssState.collectAsStateWithLifecycle()
+                    val nav by container.navigationEngine.uiState.collectAsStateWithLifecycle()
+                    val hasKey by container.apiKeyVault.hasKey.collectAsStateWithLifecycle()
+                    ImportDestinationDialog(
+                        shared, origin.hasPosition,
+                        replacing = nav.activeRoute != null || nav.status == NavigationStatus.COMPUTING_ROUTE,
+                        onDismiss = { pendingDestination = null },
+                        onStart = { pin ->
+                            val (lat, lon) = pin.point
+                            container.navigationEngine.startNavigationTo(lat, lon, pin.name,
+                                settings.vehicleType == VehicleType.TWO_WHEELER,
+                                settings.googleNavigationEnabled && hasKey && container.googleMapAvailable)
+                            scope.launch {
+                                container.settingsRepository.addRecentSearch(PlaceSuggestion(
+                                    "pin_${lat}_$lon", pin.name, "$lat, $lon", lat, lon))
+                            }
+                            currentTab = RoadSenseTab.COCKPIT
+                            cockpitMode = CockpitMode.ROAD
+                            pendingDestination = null
+                        }
+                    )
+                } }
+                if (pendingDestination == null) interruptedRide?.let { unfinished ->
                     AlertDialog(
                         onDismissRequest = { interruptedRide = null },
                         title = { Text("Unfinished Ride Found") },

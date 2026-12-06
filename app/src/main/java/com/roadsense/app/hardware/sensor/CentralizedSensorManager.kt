@@ -214,7 +214,15 @@ class CentralizedSensorManager(
                     x = v.getOrElse(0) { 0f },
                     y = v.getOrElse(1) { 0f },
                     z = v.getOrElse(2) { 0f },
-                    w = v.getOrElse(3) { 0f }
+                    w = v.getOrElse(3) {
+                        // Some rotation sensors supply only the vector part of the unit quaternion.
+                        when (sensorType) {
+                            Sensor.TYPE_ROTATION_VECTOR, Sensor.TYPE_GEOMAGNETIC_ROTATION_VECTOR,
+                            Sensor.TYPE_GAME_ROTATION_VECTOR ->
+                                kotlin.math.sqrt((1f - v[0]*v[0] - v[1]*v[1] - v[2]*v[2]).coerceAtLeast(0f))
+                            else -> 0f
+                        }
+                    }
                 )
             )) droppedSamples.incrementAndGet()
         }

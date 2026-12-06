@@ -3,6 +3,8 @@ package com.roadsense.app.map
 import android.content.Context
 import com.roadsense.app.BuildConfig
 import com.roadsense.app.core.model.RoadSurfaceQuality
+import com.roadsense.app.core.navigation.NavRoute
+import com.roadsense.app.core.navigation.TrafficSpeed
 import org.maplibre.android.geometry.LatLng
 import org.maplibre.android.geometry.LatLngBounds
 import org.maplibre.android.offline.OfflineManager
@@ -43,13 +45,14 @@ object OpenFreeMapConfig {
 
 object RoadSenseMapStyler {
 
-    fun applyDarkTheme(style: org.maplibre.android.maps.Style, enable3dBuildings: Boolean) {
+    fun applyDarkTheme(style: org.maplibre.android.maps.Style) {
         style.light?.apply {
             setColor(android.graphics.Color.WHITE)
             setIntensity(0.45f)
         }
         style.layers.forEach { layer ->
             val id = layer.id.lowercase()
+            if (id.startsWith("roadsense-")) return@forEach
             when {
                 layer is org.maplibre.android.style.layers.BackgroundLayer -> {
                     layer.setProperties(PropertyFactory.backgroundColor("#0C1016"))
@@ -77,8 +80,7 @@ object RoadSenseMapStyler {
                     )
                     layer.setProperties(
                         PropertyFactory.fillExtrusionColor("#334155"),
-                        PropertyFactory.fillExtrusionHeight(heightExpr),
-                        PropertyFactory.fillExtrusionOpacity(if (enable3dBuildings) 0.85f else 0f)
+                        PropertyFactory.fillExtrusionHeight(heightExpr)
                     )
                 }
                 layer is LineLayer && (id.contains("road") || id.contains("highway") || id.contains("street") || id.contains("bridge")) -> {
@@ -92,7 +94,11 @@ object RoadSenseMapStyler {
         style: org.maplibre.android.maps.Style,
         points: List<Triple<Double, Double, RoadSurfaceQuality>>
     ) {
-        if (points.size < 2) return
+        if (points.size < 2) {
+            style.getSourceAs<GeoJsonSource>("roadsense-route-source")
+                ?.setGeoJson(FeatureCollection.fromFeatures(emptyList()))
+            return
+        }
         val features = mutableListOf<Feature>()
         for (i in 0 until points.lastIndex) {
             val a = points[i]
@@ -117,8 +123,96 @@ object RoadSenseMapStyler {
             existing.setGeoJson(fc)
         } else {
             style.addSource(GeoJsonSource(sourceId, fc))
-            style.addLayer(
-                LineLayer(layerId, sourceId).withProperties(
+            val layer = LineLayer(layerId, sourceId).withProperties(
+                PropertyFactory.lineWidth(5.5f),
+                PropertyFactory.lineColor(org.maplibre.android.style.expressions.Expression.get("color")),
+                PropertyFactory.lineCap(org.maplibre.android.style.layers.Property.LINE_CAP_ROUND),
+                PropertyFactory.lineJoin(org.maplibre.android.style.layers.Property.LINE_JOIN_ROUND)
+            )
+            val anchor = listOf("roadsense-nav-casing-layer", "roadsense-vehicle-layer")
+                .firstOrNull { style.getLayer(it) != null }
+            if (anchor == null) style.addLayer(layer) else style.addLayerBelow(layer, anchor)
+        }
+    }
+
+    fun updateNavigationRouteLayers(
+        style: org.maplibre.android.maps.Style,
+        navRoute: NavRoute?
+    ) {
+        val casingSourceId = "roadsense-nav-casing-source"
+        val casingLayerId = "roadsense-nav-casing-layer"
+        val routeSourceId = "roadsense-nav-route-source"
+        val routeLayerId = "roadsense-nav-route-layer"
+        val destHaloSourceId = "roadsense-nav-dest-halo-source"
+        val destHaloLayerId = "roadsense-nav-dest-halo-layer"
+        val destSourceId = "roadsense-nav-dest-source"
+        val destLayerId = "roadsense-nav-dest-layer"
+
+        fun addBelowVehicleOrTop(layer: org.maplibre.android.style.layers.Layer) {
+            if (style.getLayer("roadsense-vehicle-layer") != null) {
+                style.addLayerBelow(layer, "roadsense-vehicle-layer")
+            } else {
+                style.addLayer(layer)
+            }
+        }
+
+        // 1. Route Outer Casing (dark navy/indigo glow border so route pops cleanly)
+        val casingFeatures = if (navRoute != null && navRoute.fullPolyline.size >= 2) {
+            val pts = navRoute.fullPolyline.map { Point.fromLngLat(it.lon, it.lat) }
+            listOf(Feature.fromGeometry(LineString.fromLngLats(pts)))
+        } else emptyList()
+        val casingFc = FeatureCollection.fromFeatures(casingFeatures)
+        val existingCasing = style.getSourceAs<GeoJsonSource>(casingSourceId)
+        if (existingCasing != null) {
+            existingCasing.setGeoJson(casingFc)
+        } else if (casingFeatures.isNotEmpty()) {
+            style.addSource(GeoJsonSource(casingSourceId, casingFc))
+            addBelowVehicleOrTop(
+                LineLayer(casingLayerId, casingSourceId).withProperties(
+                    PropertyFactory.lineWidth(9.5f),
+                    PropertyFactory.lineColor("#1E3A8A"),
+                    PropertyFactory.lineOpacity(0.92f),
+                    PropertyFactory.lineCap(org.maplibre.android.style.layers.Property.LINE_CAP_ROUND),
+                    PropertyFactory.lineJoin(org.maplibre.android.style.layers.Property.LINE_JOIN_ROUND)
+                )
+            )
+        }
+
+        // 2. Highlighted Navigation Route Core with Traffic Colors
+        val routeFeatures = mutableListOf<Feature>()
+        if (navRoute != null && navRoute.fullPolyline.size >= 2) {
+            val poly = navRoute.fullPolyline
+            if (navRoute.trafficSpans.isNotEmpty()) {
+                for (span in navRoute.trafficSpans) {
+                    val start = span.startIndex.coerceIn(0, poly.lastIndex)
+                    val end = span.endIndex.coerceIn(start, poly.lastIndex)
+                    if (end <= start) continue
+                    val pts = (start..end).map { Point.fromLngLat(poly[it].lon, poly[it].lat) }
+                    val color = when (span.speed) {
+                        TrafficSpeed.NORMAL -> "#4285F4"
+                        TrafficSpeed.SLOW -> "#F59E0B"
+                        TrafficSpeed.TRAFFIC_JAM -> "#EF4444"
+                        TrafficSpeed.UNKNOWN -> "#38BDF8"
+                    }
+                    routeFeatures.add(Feature.fromGeometry(LineString.fromLngLats(pts)).apply {
+                        addStringProperty("color", color)
+                    })
+                }
+            } else {
+                val pts = poly.map { Point.fromLngLat(it.lon, it.lat) }
+                routeFeatures.add(Feature.fromGeometry(LineString.fromLngLats(pts)).apply {
+                    addStringProperty("color", "#4285F4")
+                })
+            }
+        }
+        val routeFc = FeatureCollection.fromFeatures(routeFeatures)
+        val existingRoute = style.getSourceAs<GeoJsonSource>(routeSourceId)
+        if (existingRoute != null) {
+            existingRoute.setGeoJson(routeFc)
+        } else if (routeFeatures.isNotEmpty()) {
+            style.addSource(GeoJsonSource(routeSourceId, routeFc))
+            addBelowVehicleOrTop(
+                LineLayer(routeLayerId, routeSourceId).withProperties(
                     PropertyFactory.lineWidth(5.5f),
                     PropertyFactory.lineColor(org.maplibre.android.style.expressions.Expression.get("color")),
                     PropertyFactory.lineCap(org.maplibre.android.style.layers.Property.LINE_CAP_ROUND),
@@ -126,6 +220,40 @@ object RoadSenseMapStyler {
                 )
             )
         }
+
+        // 3. Destination Halo + Target Pin
+        val destFeatures = if (navRoute != null) {
+            listOf(Feature.fromGeometry(Point.fromLngLat(navRoute.roadEndpoint.lon, navRoute.roadEndpoint.lat)))
+        } else emptyList()
+        val destFc = FeatureCollection.fromFeatures(destFeatures)
+        val existingDestHalo = style.getSourceAs<GeoJsonSource>(destHaloSourceId)
+        if (existingDestHalo != null) {
+            existingDestHalo.setGeoJson(destFc)
+        } else if (destFeatures.isNotEmpty()) {
+            style.addSource(GeoJsonSource(destHaloSourceId, destFc))
+            addBelowVehicleOrTop(
+                org.maplibre.android.style.layers.CircleLayer(destHaloLayerId, destHaloSourceId).withProperties(
+                    PropertyFactory.circleRadius(18f),
+                    PropertyFactory.circleColor("#EF4444"),
+                    PropertyFactory.circleOpacity(0.24f)
+                )
+            )
+        }
+        val existingDest = style.getSourceAs<GeoJsonSource>(destSourceId)
+        if (existingDest != null) {
+            existingDest.setGeoJson(destFc)
+        } else if (destFeatures.isNotEmpty()) {
+            style.addSource(GeoJsonSource(destSourceId, destFc))
+            addBelowVehicleOrTop(
+                org.maplibre.android.style.layers.CircleLayer(destLayerId, destSourceId).withProperties(
+                    PropertyFactory.circleRadius(9.5f),
+                    PropertyFactory.circleColor("#EF4444"),
+                    PropertyFactory.circleStrokeWidth(3f),
+                    PropertyFactory.circleStrokeColor("#FFFFFF")
+                )
+            )
+        }
+
     }
 }
 

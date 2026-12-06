@@ -15,9 +15,15 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.withFrameNanos
-import androidx.compose.runtime.snapshotFlow
-import kotlinx.coroutines.flow.first
+import androidx.compose.runtime.key
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import com.roadsense.app.map.PuckFix
+import com.roadsense.app.map.PuckPose
+import com.roadsense.app.map.PuckShape
+import org.maplibre.android.style.layers.SymbolLayer
+import org.maplibre.android.style.layers.Property
+import org.maplibre.android.style.expressions.Expression
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -29,6 +35,8 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.roadsense.app.core.model.RoadSurfaceQuality
+import com.roadsense.app.core.navigation.NavRoute
+import com.roadsense.app.core.navigation.PlaceSuggestion
 import com.roadsense.app.map.OpenFreeMapConfig
 import com.roadsense.app.map.RoadSenseMapStyler
 import org.maplibre.android.camera.CameraPosition
@@ -45,16 +53,10 @@ import org.maplibre.geojson.Feature
 import org.maplibre.geojson.Point
 import kotlin.math.PI
 import kotlin.math.abs
-import kotlin.math.atan2
 import kotlin.math.cos
-import kotlin.math.sin
-import kotlin.math.sqrt
 
 /**
- * Lifecycle-aware, Google-Maps-style MapLibre Compose host using OpenFreeMap Liberty.
- * Runs a single frame-synchronized interpolation loop (`withFrameNanos`) capped to [maxFps]
- * to glide between 1 Hz GNSS fixes, apply stationary drift gating, show a GNSS accuracy halo,
- * and rotate smoothly with gyro-stabilized heading without triggering Compose recompositions.
+ * Road map with a shared GPS marker and follow camera for live navigation and ride replay.
  */
 @Composable
 fun RoadSenseMapView(
@@ -69,57 +71,74 @@ fun RoadSenseMapView(
     isDarkStyle: Boolean,
     maxFps: Int,
     accuracyM: Float = 0f,
+    lastKnown: Boolean = false,
+    fixTimeMs: Long = 0L,
+    speedErrorKmh: Float? = null,
+    replay: Boolean = false,
     routePoints: List<Triple<Double, Double, RoadSurfaceQuality>> = emptyList(),
+    navRoute: NavRoute? = null,
+    nearbyPlaces: List<PlaceSuggestion> = emptyList(),
+    googleIdleMap: Boolean = false,
+    zoomRequest: Pair<Int, Double>? = null,
+    recenterTrigger: Int = 0,
+    overviewTrigger: Int = 0,
     onUserMapInteraction: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
+    val fix = PuckFix(latitude, longitude, hasPosition, lastKnown, bearingDeg, speedKmh,
+        accuracyM, speedErrorKmh, fixTimeMs, replay)
+    val camera = FollowCamera(followVehicle, headingUp, is3dEnabled, recenterTrigger)
+    val mapModifier = modifier.semantics {
+        stateDescription = when {
+            replay -> "Recorded position"
+            lastKnown && hasPosition -> "Last known GPS position"
+            hasPosition -> "Live location"
+            else -> "Waiting for location"
+        }
+    }
+    val useGoogleMap = navRoute?.let { !it.travelMode.startsWith("OSM_") } ?: googleIdleMap
+    if (useGoogleMap) {
+        GoogleRoadMap(fix, camera, maxFps, isDarkStyle, routePoints, navRoute, nearbyPlaces,
+            zoomRequest, overviewTrigger, onUserMapInteraction, mapModifier)
+        return
+    }
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     var mapLibreMap by remember { mutableStateOf<MapLibreMap?>(null) }
     var mapStyle by remember { mutableStateOf<Style?>(null) }
-    var isLifecycleActive by remember { mutableStateOf(true) }
     var userOverrodeZoom by remember { mutableStateOf(false) }
 
-    // Latest values read directly inside the render loop without restarting LaunchedEffect
-    val latestHasPosition by rememberUpdatedState(hasPosition)
-    val latestLat by rememberUpdatedState(latitude)
-    val latestLon by rememberUpdatedState(longitude)
-    val latestBearing by rememberUpdatedState(bearingDeg)
-    val latestSpeedKmh by rememberUpdatedState(speedKmh)
-    val latestAccuracyM by rememberUpdatedState(accuracyM)
-    val latestFollow by rememberUpdatedState(followVehicle)
-    val latest3d by rememberUpdatedState(is3dEnabled)
-    val latestHeadingUp by rememberUpdatedState(headingUp)
-    val latestMaxFps by rememberUpdatedState(maxFps)
+    val latestInteraction by rememberUpdatedState(onUserMapInteraction)
 
-    val mapView = remember {
+    val mapView = remember(context, lifecycleOwner) {
         MapView(context).apply {
             onCreate(null)
         }
     }
 
     DisposableEffect(lifecycleOwner, mapView) {
+        var started = false
+        var resumed = false
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_START -> { isLifecycleActive = true; mapView.onStart() }
-                Lifecycle.Event.ON_RESUME -> { isLifecycleActive = true; mapView.onResume() }
-                Lifecycle.Event.ON_PAUSE -> { isLifecycleActive = false; mapView.onPause() }
-                Lifecycle.Event.ON_STOP -> { isLifecycleActive = false; mapView.onStop() }
-                Lifecycle.Event.ON_DESTROY -> { isLifecycleActive = false; mapView.onDestroy() }
+                Lifecycle.Event.ON_START -> { mapView.onStart(); started = true }
+                Lifecycle.Event.ON_RESUME -> { mapView.onResume(); resumed = true }
+                Lifecycle.Event.ON_PAUSE -> { mapView.onPause(); resumed = false }
+                Lifecycle.Event.ON_STOP -> { mapView.onStop(); started = false }
                 else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
-            mapView.onPause()
-            mapView.onStop()
+            if (resumed) mapView.onPause()
+            if (started) mapView.onStop()
             mapView.onDestroy()
         }
     }
 
     LaunchedEffect(mapView) {
-        mapView.setMaximumFps(latestMaxFps)
+        mapView.setMaximumFps(maxFps)
         mapView.getMapAsync { map ->
             mapLibreMap = map
             map.uiSettings.isAttributionEnabled = false
@@ -130,211 +149,142 @@ fun RoadSenseMapView(
             map.uiSettings.isZoomGesturesEnabled = true
             map.addOnMoveListener(object : MapLibreMap.OnMoveListener {
                 override fun onMoveBegin(detector: org.maplibre.android.gestures.MoveGestureDetector) {
-                    onUserMapInteraction()
+                    latestInteraction()
                 }
                 override fun onMove(detector: org.maplibre.android.gestures.MoveGestureDetector) {}
                 override fun onMoveEnd(detector: org.maplibre.android.gestures.MoveGestureDetector) {}
             })
             map.addOnScaleListener(object : MapLibreMap.OnScaleListener {
                 override fun onScaleBegin(detector: org.maplibre.android.gestures.StandardScaleGestureDetector) {
+                    // Preserve pinch-zoom level without cancelling vehicle follow
                     userOverrodeZoom = true
-                    onUserMapInteraction()
                 }
                 override fun onScale(detector: org.maplibre.android.gestures.StandardScaleGestureDetector) {}
                 override fun onScaleEnd(detector: org.maplibre.android.gestures.StandardScaleGestureDetector) {}
             })
-            map.setStyle(OpenFreeMapConfig.LIBERTY_STYLE_URL) { style ->
+        }
+    }
+
+    DisposableEffect(mapLibreMap, isDarkStyle) {
+        var current = true
+        mapStyle = null
+        mapLibreMap?.setStyle(OpenFreeMapConfig.LIBERTY_STYLE_URL) { style ->
+            if (current) {
+                if (isDarkStyle) RoadSenseMapStyler.applyDarkTheme(style)
                 mapStyle = style
-                if (isDarkStyle) {
-                    RoadSenseMapStyler.applyDarkTheme(style, enable3dBuildings = latest3d)
-                }
             }
         }
+        onDispose { current = false }
     }
 
     LaunchedEffect(maxFps, mapView) {
         mapView.setMaximumFps(maxFps)
     }
 
-    LaunchedEffect(is3dEnabled, isDarkStyle, mapStyle) {
+    LaunchedEffect(is3dEnabled, mapStyle) {
         val style = mapStyle ?: return@LaunchedEffect
-        if (isDarkStyle) {
-            RoadSenseMapStyler.applyDarkTheme(style, enable3dBuildings = is3dEnabled)
-        } else {
-            style.layers.filterIsInstance<FillExtrusionLayer>()
-                .forEach { layer ->
-                    layer.setProperties(
-                        PropertyFactory.fillExtrusionOpacity(if (is3dEnabled) 0.72f else 0f)
-                    )
-                }
+        val opacity = if (!is3dEnabled) 0f else if (isDarkStyle) 0.85f else 0.72f
+        style.layers.filterIsInstance<FillExtrusionLayer>().forEach { layer ->
+            layer.setProperties(PropertyFactory.fillExtrusionOpacity(opacity))
         }
     }
 
     LaunchedEffect(routePoints, mapStyle) {
         val style = mapStyle ?: return@LaunchedEffect
-        if (routePoints.size >= 2) {
-            RoadSenseMapStyler.updateRouteAndRoadQualityLayers(style, routePoints)
-        }
+        RoadSenseMapStyler.updateRouteAndRoadQualityLayers(style, routePoints)
     }
 
-    // Immediate smooth transition when user toggles 2D/3D or Heading-Up
-    LaunchedEffect(is3dEnabled, headingUp, mapLibreMap) {
-        val map = mapLibreMap ?: return@LaunchedEffect
-        val tilt = if (is3dEnabled) 55.0 else 0.0
-        val camBearing = if (headingUp) (latestBearing ?: 0f).toDouble() else 0.0
-        val pos = CameraPosition.Builder(map.cameraPosition)
-            .tilt(tilt)
-            .bearing(camBearing)
-            .build()
-        map.easeCamera(CameraUpdateFactory.newCameraPosition(pos), 350)
-    }
-
-    // Single frame-synchronized interpolation loop (paused when lifecycle inactive)
-    LaunchedEffect(mapLibreMap, mapStyle, isLifecycleActive) {
-        if (!isLifecycleActive) return@LaunchedEffect
-        val map = mapLibreMap ?: return@LaunchedEffect
+    LaunchedEffect(navRoute, mapStyle) {
         val style = mapStyle ?: return@LaunchedEffect
+        RoadSenseMapStyler.updateNavigationRouteLayers(style, navRoute)
+    }
 
-        var gatedLat = 0.0
-        var gatedLon = 0.0
-        var renderLat = 0.0
-        var renderLon = 0.0
-        var renderBearing = latestBearing ?: 0f
-        var lastPuckLat = 0.0
-        var lastPuckLon = 0.0
-        var lastPuckAcc = -1f
-        var lastAppliedBearing = -999f
-        var lastAppliedLat = 0.0
-        var lastAppliedLon = 0.0
-        var hasFix = false
-        var hasCenteredOnce = false
-        var lastFrameNs = 0L
+    // Smooth camera zoom in / out from UI buttons
+    LaunchedEffect(zoomRequest, mapLibreMap) {
+        val req = zoomRequest ?: return@LaunchedEffect
+        val map = mapLibreMap ?: return@LaunchedEffect
+        if (req.first > 0) {
+            userOverrodeZoom = true
+            map.moveCamera(CameraUpdateFactory.zoomBy(req.second))
+        }
+    }
 
-        fun target() = listOf(
-            latestHasPosition, latestLat, latestLon, latestBearing, latestSpeedKmh,
-            latestAccuracyM, latestFollow, latest3d, latestHeadingUp, latestMaxFps, userOverrodeZoom
-        )
-        while (true) {
-            val frameTarget = target()
-            var settled = false
-            withFrameNanos { frameNs ->
-                val minFrameIntervalNs = 1_000_000_000L / latestMaxFps.coerceIn(10, 60)
-                if (lastFrameNs != 0L && (frameNs - lastFrameNs) < minFrameIntervalNs) {
-                    return@withFrameNanos
-                }
-                val dtSec = if (lastFrameNs == 0L) 0.016f else ((frameNs - lastFrameNs) / 1_000_000_000f).coerceIn(0.005f, 0.1f)
-                lastFrameNs = frameNs
+    // Smoothly frame full navigation route bounds
+    LaunchedEffect(overviewTrigger, mapLibreMap) {
+        if (overviewTrigger <= 0) return@LaunchedEffect
+        val map = mapLibreMap ?: return@LaunchedEffect
+        val poly = navRoute?.fullPolyline ?: return@LaunchedEffect
+        if (poly.size < 2) return@LaunchedEffect
+        val builder = org.maplibre.android.geometry.LatLngBounds.Builder()
+        for (p in poly) builder.include(LatLng(p.lat, p.lon))
+        if (hasPosition) builder.include(LatLng(latitude, longitude))
+        runCatching {
+            map.easeCamera(
+                CameraUpdateFactory.newLatLngBounds(builder.build(), 90, 220, 90, 220),
+                650
+            )
+        }
+    }
 
-                val rawLat = latestLat
-                val rawLon = latestLon
-                val targetBearing = if (latestHeadingUp) latestBearing ?: 0f else 0f
-
-                // Smooth shortest-angle interpolation for bearing
-                val angleDiff = ((targetBearing - renderBearing + 540f) % 360f) - 180f
-                val bearingAlpha = (1f - kotlin.math.exp(-14f * dtSec)).coerceIn(0.05f, 1f)
-                renderBearing = ((renderBearing + angleDiff * bearingAlpha) + 360f) % 360f
-
-                if (latestHasPosition) {
-                    val firstFix = !hasFix
-                    if (!hasFix) {
-                        gatedLat = rawLat
-                        gatedLon = rawLon
-                        renderLat = rawLat
-                        renderLon = rawLon
-                        hasFix = true
-                    } else {
-                        val jumpM = haversineMeters(gatedLat, gatedLon, rawLat, rawLon)
-                        val stationaryThreshold = maxOf(latestAccuracyM * 0.6, 5.0)
-                        // Stationary drift gate: ignore GPS wandering when parked
-                        if ((latestSpeedKmh ?: 0f) >= 2.8f || jumpM > stationaryThreshold) {
-                            gatedLat = rawLat
-                            gatedLon = rawLon
-                        }
-                    }
-
-                    // Smooth position interpolation between 1 Hz GNSS fixes
-                    val posAlpha = (1.0 - kotlin.math.exp(-6.5 * dtSec)).coerceIn(0.02, 1.0)
-                    renderLat += (gatedLat - renderLat) * posAlpha
-                    renderLon += (gatedLon - renderLon) * posAlpha
-
-                    // Skip GeoJSON/JNI updates when puck hasn't moved
-                    if (firstFix || abs(renderLat - lastPuckLat) > 1e-7 || abs(renderLon - lastPuckLon) > 1e-7 || abs(latestAccuracyM - lastPuckAcc) > 0.5f) {
-                        lastPuckLat = renderLat
-                        lastPuckLon = renderLon
-                        lastPuckAcc = latestAccuracyM
-                        updateVehiclePuckAndHalo(
-                            style = style,
-                            lat = renderLat,
-                            lon = renderLon,
-                            accuracyM = latestAccuracyM,
-                            zoom = map.cameraPosition.zoom
-                        )
-                    }
-                }
-
-                if (!latestHasPosition && hasFix) {
-                    hasFix = false
-                    hasCenteredOnce = false
-                    for (id in listOf("roadsense-vehicle-source", "roadsense-accuracy-source")) {
-                        style.getSourceAs<GeoJsonSource>(id)?.setGeoJson(org.maplibre.geojson.FeatureCollection.fromFeatures(emptyList()))
-                    }
-                }
-
-                if (latestFollow && hasFix) {
-                    val bearingChanged = abs(((renderBearing - lastAppliedBearing + 540f) % 360f) - 180f) > 0.15f
-                    val posChanged = abs(renderLat - lastAppliedLat) > 1e-7 || abs(renderLon - lastAppliedLon) > 1e-7
-                    if (!hasCenteredOnce || bearingChanged || posChanged) {
-                        lastAppliedBearing = renderBearing
-                        lastAppliedLat = renderLat
-                        lastAppliedLon = renderLon
-
-                        val tilt = if (latest3d) 55.0 else 0.0
-                        val paddingTopPx = if (mapView.height > 0) mapView.height * 0.25 else 200.0
-
-                        if (!hasFix) {
-                            val pos = CameraPosition.Builder(map.cameraPosition)
-                                .tilt(tilt)
-                                .bearing(renderBearing.toDouble())
-                                .build()
-                            map.moveCamera(CameraUpdateFactory.newCameraPosition(pos))
-                        } else {
-                            val targetZoom = if (!hasCenteredOnce) {
-                                hasCenteredOnce = true
-                                16.4
-                            } else if (userOverrodeZoom) {
-                                map.cameraPosition.zoom
-                            } else {
-                                // Speed-dependent zoom with gentle damping
-                                val desiredZoom = when {
-                                    (latestSpeedKmh ?: 0f) > 85f -> 14.8
-                                    (latestSpeedKmh ?: 0f) > 45f -> 15.8
-                                    else -> 16.6
-                                }
-                                val curZ = map.cameraPosition.zoom
-                                curZ + (desiredZoom - curZ) * 0.04
-                            }
-                            val pos = CameraPosition.Builder()
-                                .target(LatLng(renderLat, renderLon))
-                                .zoom(targetZoom)
-                                .tilt(tilt)
-                                .bearing(renderBearing.toDouble())
-                                .padding(0.0, paddingTopPx, 0.0, 0.0)
-                                .build()
-                            map.moveCamera(CameraUpdateFactory.newCameraPosition(pos))
-                        }
-                    }
-                }
-                settled = (!hasFix || haversineMeters(renderLat, renderLon, gatedLat, gatedLon) < 0.05) &&
-                    abs(angleDiff) < 0.1f
+    val map = mapLibreMap
+    val style = mapStyle
+    if (map != null && style != null) key(style) {
+        val density = context.resources.displayMetrics.density
+        val layers = remember(style) { MapLibreLocationPuck(style, density) }
+        var centered by remember { mutableStateOf(false) }
+        var previousMode by remember { mutableStateOf<FollowCamera?>(null) }
+        var lastCameraPose by remember { mutableStateOf<PuckPose?>(null) }
+        var appliedBearing by remember { mutableStateOf<Float?>(null) }
+        LocationPuckFrames(fix, camera, maxFps) { pose, mode, bearing ->
+            val oldMode = previousMode
+            previousMode = mode
+            layers.draw(pose)
+            val changedMode = oldMode != mode
+            val resetZoom = oldMode != null && mode.recenter != oldMode.recenter
+            if (resetZoom) userOverrodeZoom = false
+            if (pose == null) {
+                centered = false
+                lastCameraPose = null
             }
-            if (settled) {
-                snapshotFlow { target() }.first { it != frameTarget }
-                lastFrameNs = 0L
+            val last = lastCameraPose
+            val moved = pose != null && (last == null || pose.lat != last.lat || pose.lon != last.lon)
+            if (changedMode || (mode.follow && (moved || bearing != appliedBearing))) {
+                val current = map.cameraPosition
+                val builder = CameraPosition.Builder(current).tilt(if (mode.tilted) 55.0 else 0.0)
+                if (mode.follow) {
+                    builder.bearing(bearing.toDouble())
+                    appliedBearing = bearing
+                }
+                if (mode.follow && pose != null) {
+                    val desiredZoom = when {
+                        (speedKmh ?: 0f) > 85f -> 14.8
+                        (speedKmh ?: 0f) > 45f -> 15.8
+                        else -> 16.6
+                    }
+                    val zoom = when {
+                        resetZoom -> 16.4
+                        userOverrodeZoom -> current.zoom
+                        !centered -> 16.4
+                        !moved -> current.zoom
+                        else -> current.zoom + (desiredZoom - current.zoom) * 0.04
+                    }
+                    builder.target(LatLng(pose.lat, pose.lon)).zoom(zoom)
+                        .padding(0.0, mapView.height * 0.25, 0.0, 0.0)
+                    centered = true
+                    lastCameraPose = pose
+                }
+                // An overview or a pan owns its camera until the user resumes follow.
+                if (mode.follow || (oldMode != null && oldMode.tilted != mode.tilted)) {
+                    val update = CameraUpdateFactory.newCameraPosition(builder.build())
+                    if (changedMode && oldMode != null && pose?.shape != PuckShape.ARROW) {
+                        map.easeCamera(update, 320)
+                    } else map.moveCamera(update)
+                }
             }
         }
     }
 
-    Box(modifier = modifier) {
+    Box(modifier = mapModifier) {
         AndroidView(
             factory = { mapView },
             modifier = Modifier.fillMaxSize()
@@ -353,67 +303,51 @@ fun RoadSenseMapView(
     }
 }
 
-private fun updateVehiclePuckAndHalo(
-    style: Style,
-    lat: Double,
-    lon: Double,
-    accuracyM: Float,
-    zoom: Double
-) {
-    val pointFeature = Feature.fromGeometry(Point.fromLngLat(lon, lat))
+private class MapLibreLocationPuck(style: Style, density: Float) {
+    private val empty = org.maplibre.geojson.FeatureCollection.fromFeatures(emptyList())
+    private val source = GeoJsonSource("roadsense-vehicle-source", empty)
+    private val halo = CircleLayer("roadsense-accuracy-layer", source.id)
+    private var last: PuckPose? = null
 
-    // Approximate meters-per-pixel at current latitude & zoom for visual accuracy halo
-    val metersPerPx = (156543.03392 * cos(lat * PI / 180.0)) / Math.pow(2.0, zoom)
-    val haloRadiusPx = if (accuracyM > 0f && metersPerPx > 0.0) {
-        (accuracyM / metersPerPx).toFloat().coerceIn(12f, 90f)
-    } else {
-        16f
+    init {
+        style.addSource(source)
+        PuckShape.entries.forEach { style.addImage(it.name, puckBitmap(it, density)) }
+        style.addLayer(halo.withProperties(
+            PropertyFactory.circleColor(android.graphics.Color.argb(40, 255, 143, 64)),
+            PropertyFactory.circleStrokeColor(android.graphics.Color.argb(80, 255, 143, 64)),
+            PropertyFactory.circleStrokeWidth(1f),
+            PropertyFactory.circlePitchAlignment(Property.CIRCLE_PITCH_ALIGNMENT_MAP)
+        ))
+        style.addLayer(SymbolLayer("roadsense-vehicle-layer", source.id).withProperties(
+            PropertyFactory.iconImage(Expression.get("shape")),
+            PropertyFactory.iconRotate(Expression.get("bearing")),
+            PropertyFactory.iconRotationAlignment(Property.ICON_ROTATION_ALIGNMENT_MAP),
+            PropertyFactory.iconPitchAlignment(Property.ICON_PITCH_ALIGNMENT_VIEWPORT),
+            PropertyFactory.iconAllowOverlap(true),
+            PropertyFactory.iconIgnorePlacement(true)
+        ))
     }
 
-    val haloSourceId = "roadsense-accuracy-source"
-    val haloLayerId = "roadsense-accuracy-layer"
-    val existingHalo = style.getSourceAs<GeoJsonSource>(haloSourceId)
-    if (existingHalo != null) {
-        existingHalo.setGeoJson(pointFeature)
-        style.getLayerAs<CircleLayer>(haloLayerId)?.setProperties(
-            PropertyFactory.circleRadius(haloRadiusPx)
-        )
-    } else {
-        style.addSource(GeoJsonSource(haloSourceId, pointFeature))
-        style.addLayer(
-            CircleLayer(haloLayerId, haloSourceId).withProperties(
-                PropertyFactory.circleRadius(haloRadiusPx),
-                PropertyFactory.circleColor("#33FF8C42"),
-                PropertyFactory.circleStrokeWidth(1f),
-                PropertyFactory.circleStrokeColor("#66FF8C42")
-            )
-        )
+    fun draw(pose: PuckPose?) {
+        val old = last
+        if (pose == old) return
+        last = pose
+        if (pose == null) {
+            source.setGeoJson(empty)
+            return
+        }
+        if (old == null || old.accuracy != pose.accuracy || abs(old.lat - pose.lat) > 0.001) {
+            // MapLibre uses a 512-unit tile at zoom zero. A zoom expression keeps the
+            // uncertainty footprint scaled even when the vehicle is parked and the user pinches.
+            val radius = pose.accuracy / (78271.52 * cos(pose.lat * PI / 180).coerceAtLeast(0.001))
+            halo.setProperties(PropertyFactory.circleRadius(Expression.interpolate(
+                Expression.exponential(2), Expression.zoom(),
+                Expression.stop(0, radius), Expression.stop(24, radius * 16777216.0)
+            )))
+        }
+        source.setGeoJson(Feature.fromGeometry(Point.fromLngLat(pose.lon, pose.lat)).apply {
+            addStringProperty("shape", pose.shape.name)
+            addNumberProperty("bearing", if (pose.shape == PuckShape.ARROW) pose.bearing else 0f)
+        })
     }
-
-    val puckSourceId = "roadsense-vehicle-source"
-    val puckLayerId = "roadsense-vehicle-layer"
-    val existingPuck = style.getSourceAs<GeoJsonSource>(puckSourceId)
-    if (existingPuck != null) {
-        existingPuck.setGeoJson(pointFeature)
-    } else {
-        style.addSource(GeoJsonSource(puckSourceId, pointFeature))
-        style.addLayer(
-            CircleLayer(puckLayerId, puckSourceId).withProperties(
-                PropertyFactory.circleRadius(9f),
-                PropertyFactory.circleColor("#FF8C42"),
-                PropertyFactory.circleStrokeWidth(3f),
-                PropertyFactory.circleStrokeColor("#FFFFFF")
-            )
-        )
-    }
-}
-
-private fun haversineMeters(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double {
-    val r = 6_371_000.0
-    val dLat = (lat2 - lat1) * PI / 180.0
-    val dLon = (lon2 - lon1) * PI / 180.0
-    val a = sin(dLat / 2) * sin(dLat / 2) +
-        cos(lat1 * PI / 180.0) * cos(lat2 * PI / 180.0) *
-        sin(dLon / 2) * sin(dLon / 2)
-    return 2.0 * r * atan2(sqrt(a), sqrt(1.0 - a))
 }

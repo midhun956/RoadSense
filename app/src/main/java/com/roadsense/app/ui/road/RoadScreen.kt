@@ -99,8 +99,11 @@ fun RoadScreen(
             RoadSenseMapView(
                 latitude = gnss.latitude,
                 longitude = gnss.longitude,
-                hasPosition = gnss.hasPosition && gnss.freshness == com.roadsense.app.core.model.GnssFreshness.FRESH,
-                bearingDeg = dynamics.headingDeg ?: 0f,
+                hasPosition = gnss.hasPosition,
+                lastKnown = gnss.freshness != com.roadsense.app.core.model.GnssFreshness.FRESH,
+                fixTimeMs = gnss.elapsedRealtimeNanos / 1_000_000,
+                speedErrorKmh = gnss.speedAccuracyMps?.times(3.6f),
+                bearingDeg = gnss.bearingDeg.takeIf { gnss.hasBearing },
                 speedKmh = gnss.speedMs.takeIf { gnss.hasSpeed }?.times(3.6f),
                 is3dEnabled = false,
                 headingUp = true,

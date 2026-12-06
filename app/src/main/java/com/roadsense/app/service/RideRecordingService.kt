@@ -75,6 +75,11 @@ class RideRecordingService : Service() {
         private const val CONSUMER_ID = "RideRecordingService"
         private const val FLUSH_BATCH_SIZE = 10
         private const val CHECKPOINT_INTERVAL_MS = 10_000L
+        const val MIN_VALID_RIDE_DURATION_MS = 5_000L
+        const val MIN_VALID_RIDE_DISTANCE_M = 15.0
+
+        fun isAccidentalShortRide(durationMs: Long, distanceMeters: Double): Boolean =
+            durationMs < MIN_VALID_RIDE_DURATION_MS && distanceMeters < MIN_VALID_RIDE_DISTANCE_M
 
         private val _stats = MutableStateFlow(ActiveRideStats())
         val stats: StateFlow<ActiveRideStats> = _stats.asStateFlow()
@@ -439,62 +444,77 @@ class RideRecordingService : Service() {
                         val existing = container.database.rideDao().getRide(currentRideId)
 
                         if (existing != null) {
-                            val hasMountedDynamics = activeConfig == RecordingConfig.FIXED_MOUNT &&
-                                s.dynamicsAvailability == AvailabilityState.AVAILABLE
-                            val hasRoadIntel = activeConfig == RecordingConfig.FIXED_MOUNT &&
-                                s.roadIntelAvailability == AvailabilityState.AVAILABLE
+                            val wallActiveMs = (System.currentTimeMillis() - existing.startTimeMs - s.pausedDurationMs).coerceAtLeast(0L)
+                            val effectiveDurationMs = maxOf(s.totalDurationMs, wallActiveMs)
+                            if (isAccidentalShortRide(effectiveDurationMs, s.distanceMeters)) {
+                                pendingPoints.clear()
+                                pendingEvents.clear()
+                                container.database.rideDao().deleteRide(currentRideId)
+                                kotlinx.coroutines.withContext(Dispatchers.Main) {
+                                    android.widget.Toast.makeText(
+                                        applicationContext,
+                                        "Short ride (< 5s) discarded",
+                                        android.widget.Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                            } else {
+                                val hasMountedDynamics = activeConfig == RecordingConfig.FIXED_MOUNT &&
+                                    s.dynamicsAvailability == AvailabilityState.AVAILABLE
+                                val hasRoadIntel = activeConfig == RecordingConfig.FIXED_MOUNT &&
+                                    s.roadIntelAvailability == AvailabilityState.AVAILABLE
 
-                            val finalRide = existing.copy(
-                                endTimeMs = System.currentTimeMillis(),
-                                lastCheckpointMs = maxOf(System.currentTimeMillis(), existing.lastCheckpointMs + 1),
-                                movingDurationMs = s.movingDurationMs,
-                                stoppedDurationMs = s.stoppedDurationMs,
-                                pausedDurationMs = s.pausedDurationMs,
-                                distanceMeters = s.distanceMeters,
-                                avgSpeedKmh = s.avgSpeedKmh,
-                                maxSpeedKmh = s.maxSpeedKmh,
-                                maxLeftLeanDeg = if (hasMountedDynamics) dyn.leftLean else null,
-                                maxRightLeanDeg = if (hasMountedDynamics) dyn.rightLean else null,
-                                peakAccelG = if (hasMountedDynamics) dyn.acceleration else if (activeConfig == RecordingConfig.POCKET_ENHANCED) gnssPeakAccelG else null,
-                                peakBrakingG = if (hasMountedDynamics) dyn.braking else if (activeConfig == RecordingConfig.POCKET_ENHANCED) gnssPeakBrakingG else null,
-                                peakLateralG = if (hasMountedDynamics) dyn.lateral else if (activeConfig == RecordingConfig.POCKET_ENHANCED) gnssPeakLateralG else null,
-                                instantaneousPeakAccelG = if (hasMountedDynamics) dyn.instantaneousAcceleration else null,
-                                instantaneousPeakBrakingG = if (hasMountedDynamics) dyn.instantaneousBraking else null,
-                                dynamicsSource = when {
-                                    hasMountedDynamics -> MeasurementSource.DERIVED_CALCULATION.name
-                                    activeConfig == RecordingConfig.POCKET_ENHANCED -> MeasurementSource.GNSS_ESTIMATE.name
-                                    else -> MeasurementSource.UNAVAILABLE.name
-                                },
-                                elevationGainM = s.elevationGainM,
-                                elevationLossM = s.elevationLossM,
-                                minAltM = minAltM,
-                                maxAltM = maxAltM,
-                                altitudeReferenceSystem = lastAltRefSystem.name,
-                                geoidSeparationM = lastGeoidSepM,
-                                appliedGeoidCorrectionM = lastAppliedCorrM,
-                                comfortSum = road.comfortSum.takeIf { hasRoadIntel },
-                                comfortWindowCount = road.validWindowCount.takeIf { hasRoadIntel },
-                                validMountedPoints = validMountedPoints.takeIf { activeConfig == RecordingConfig.FIXED_MOUNT },
-                                unavailableMountedPoints = unavailableMountedPoints.takeIf { activeConfig == RecordingConfig.FIXED_MOUNT },
-                                comfortScore = if (hasRoadIntel && road.comfortScore != null) road.comfortScore else null,
-                                potholeCount = if (hasRoadIntel) road.potholeCount else null,
-                                bumpCount = if (hasRoadIntel) road.bumpCount else null,
-                                roughDistanceM = if (hasRoadIntel) roughDistM else null,
-                                smoothDistanceM = if (hasRoadIntel) smoothDistM else null,
-                                recoveryState = "COMPLETED",
-                                isActive = false
-                            )
-                            val batch = pendingPoints.toList()
-                            val saved = container.database.trackPointDao().flushPointsAndUpdateRide(
-                                points = batch,
-                                ride = finalRide,
-                                rideDao = container.database.rideDao(),
-                                events = pendingEvents.toList(),
-                                eventDao = container.database.roadEventDao()
-                            )
-                            if (!saved) throw android.database.SQLException("Ride was changed before completion")
-                            pendingPoints.clear()
-                            pendingEvents.clear()
+                                val finalRide = existing.copy(
+                                    endTimeMs = System.currentTimeMillis(),
+                                    lastCheckpointMs = maxOf(System.currentTimeMillis(), existing.lastCheckpointMs + 1),
+                                    movingDurationMs = s.movingDurationMs,
+                                    stoppedDurationMs = s.stoppedDurationMs,
+                                    pausedDurationMs = s.pausedDurationMs,
+                                    distanceMeters = s.distanceMeters,
+                                    avgSpeedKmh = s.avgSpeedKmh,
+                                    maxSpeedKmh = s.maxSpeedKmh,
+                                    maxLeftLeanDeg = if (hasMountedDynamics) dyn.leftLean else null,
+                                    maxRightLeanDeg = if (hasMountedDynamics) dyn.rightLean else null,
+                                    peakAccelG = if (hasMountedDynamics) dyn.acceleration else if (activeConfig == RecordingConfig.POCKET_ENHANCED) gnssPeakAccelG else null,
+                                    peakBrakingG = if (hasMountedDynamics) dyn.braking else if (activeConfig == RecordingConfig.POCKET_ENHANCED) gnssPeakBrakingG else null,
+                                    peakLateralG = if (hasMountedDynamics) dyn.lateral else if (activeConfig == RecordingConfig.POCKET_ENHANCED) gnssPeakLateralG else null,
+                                    instantaneousPeakAccelG = if (hasMountedDynamics) dyn.instantaneousAcceleration else null,
+                                    instantaneousPeakBrakingG = if (hasMountedDynamics) dyn.instantaneousBraking else null,
+                                    dynamicsSource = when {
+                                        hasMountedDynamics -> MeasurementSource.DERIVED_CALCULATION.name
+                                        activeConfig == RecordingConfig.POCKET_ENHANCED -> MeasurementSource.GNSS_ESTIMATE.name
+                                        else -> MeasurementSource.UNAVAILABLE.name
+                                    },
+                                    elevationGainM = s.elevationGainM,
+                                    elevationLossM = s.elevationLossM,
+                                    minAltM = minAltM,
+                                    maxAltM = maxAltM,
+                                    altitudeReferenceSystem = lastAltRefSystem.name,
+                                    geoidSeparationM = lastGeoidSepM,
+                                    appliedGeoidCorrectionM = lastAppliedCorrM,
+                                    comfortSum = road.comfortSum.takeIf { hasRoadIntel },
+                                    comfortWindowCount = road.validWindowCount.takeIf { hasRoadIntel },
+                                    validMountedPoints = validMountedPoints.takeIf { activeConfig == RecordingConfig.FIXED_MOUNT },
+                                    unavailableMountedPoints = unavailableMountedPoints.takeIf { activeConfig == RecordingConfig.FIXED_MOUNT },
+                                    comfortScore = if (hasRoadIntel && road.comfortScore != null) road.comfortScore else null,
+                                    potholeCount = if (hasRoadIntel) road.potholeCount else null,
+                                    bumpCount = if (hasRoadIntel) road.bumpCount else null,
+                                    roughDistanceM = if (hasRoadIntel) roughDistM else null,
+                                    smoothDistanceM = if (hasRoadIntel) smoothDistM else null,
+                                    recoveryState = "COMPLETED",
+                                    isActive = false
+                                )
+                                val batch = pendingPoints.toList()
+                                val saved = container.database.trackPointDao().flushPointsAndUpdateRide(
+                                    points = batch,
+                                    ride = finalRide,
+                                    rideDao = container.database.rideDao(),
+                                    events = pendingEvents.toList(),
+                                    eventDao = container.database.roadEventDao()
+                                )
+                                if (!saved) throw android.database.SQLException("Ride was changed before completion")
+                                pendingPoints.clear()
+                                pendingEvents.clear()
+                            }
                         }
 
                     }
