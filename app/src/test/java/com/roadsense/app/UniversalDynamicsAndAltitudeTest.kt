@@ -305,4 +305,21 @@ class UniversalDynamicsAndAltitudeTest {
         }
     }
 
+    @Test
+    fun sustainedTracker_survivesBriefSensorBatchGapAndQuicklyTracksShocks() {
+        val tracker = SustainedDynamicsTracker()
+        var ts = 1_000_000_000L
+        repeat(30) {
+            ts += 20_000_000L
+            tracker.updateAccel(ts, -0.40f, 0f, 0.05f, isValidSample = true)
+        }
+        ts += 250_000_000L // normal Android sensor batching jitter (< 450 ms)
+        repeat(20) {
+            ts += 20_000_000L
+            tracker.updateAccel(ts, -0.40f, 0f, 0.05f, isValidSample = true)
+        }
+        assertNotNull(tracker.sustainedPeakBrakingG)
+        assertEquals(0.40f, tracker.sustainedPeakBrakingG!!, 0.08f)
+    }
+
 }

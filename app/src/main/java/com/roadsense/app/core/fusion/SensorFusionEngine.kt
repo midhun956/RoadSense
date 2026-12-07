@@ -109,6 +109,8 @@ class SensorFusionEngine(
         rideObservations.clear()
         tracker?.clearWindows()
         if (tracker != null) {
+            mountShifted = false
+            mountShiftCounter = 0
             fusedLeanDeg = 0f
             displayLeanDeg = 0f
             leanLP.reset()
@@ -126,8 +128,11 @@ class SensorFusionEngine(
 
     @Synchronized
     fun rideDynamics(timestampNs: Long): VehicleDynamicsState? {
-        if (rideTracker == null || rideCalibration != calibration || timestampNs < rideStartNs) return null
-        return rideObservations.lastOrNull { timestampNs - it.timestampNs in 0L..200_000_000L }?.dynamics
+        if (rideTracker == null || !matchesRidePolicy() || timestampNs < rideStartNs) return null
+        return rideObservations
+            .minByOrNull { abs(timestampNs - it.timestampNs) }
+            ?.takeIf { abs(timestampNs - it.timestampNs) <= 500_000_000L }
+            ?.dynamics
     }
 
     @Synchronized
@@ -139,13 +144,21 @@ class SensorFusionEngine(
 
     @Synchronized
     fun isRideMountStable(): Boolean =
-        rideTracker != null && rideCalibration == calibration && !calibrationInProgress && !mountShifted && mountShiftCounter == 0
+        rideTracker != null && matchesRidePolicy() && !calibrationInProgress && !mountShifted
+
+    private fun matchesRidePolicy(): Boolean {
+        val rc = rideCalibration ?: return false
+        return calibration.isCalibrated &&
+            calibration.mountType == rc.mountType &&
+            calibration.vehicleType == rc.vehicleType &&
+            calibration.calibratedAtMs == rc.calibratedAtMs
+    }
 
 
-    // Smoothed filters for display
-    private val accelLPX = LowPassFilter(2.5f)
-    private val accelLPY = LowPassFilter(2.5f)
-    private val accelLPZ = LowPassFilter(3.0f)
+    // Smoothed filters for display (higher cutoff reduces shock/braking lag)
+    private val accelLPX = LowPassFilter(4.5f)
+    private val accelLPY = LowPassFilter(4.5f)
+    private val accelLPZ = LowPassFilter(8.0f)
     private val leanLP = LowPassFilter(3.0f)
     private val yawRateLP = LowPassFilter(3.0f)
     private val horizonRollLP = LowPassFilter(4.0f)
@@ -424,9 +437,9 @@ class SensorFusionEngine(
 
     private fun handleAccel(sample: SensorSample) {
         if (sample.timestampNs <= lastAccelTsNs) return
-        val dt = if (lastAccelTsNs > 0L) (sample.timestampNs - lastAccelTsNs) / 1_000_000_000f else 0.02f
+        val rawDt = if (lastAccelTsNs > 0L) (sample.timestampNs - lastAccelTsNs) / 1_000_000_000f else 0.02f
         lastAccelTsNs = sample.timestampNs
-        if (dt > 0.15f) {
+        if (rawDt > 0.5f) {
             sustainedTracker.clearWindows()
             rideTracker?.clearWindows()
             longitudinalKalman.reset()
@@ -434,14 +447,15 @@ class SensorFusionEngine(
             longitudinalAvailable = false
             return
         }
+        val dt = rawDt.coerceIn(0.002f, 0.2f)
 
         val rawDev = Vec3(sample.x, sample.y, sample.z)
 
         // Gravity compensation via adaptive Mahony quaternion attitude
         val fallbackG = gnssAcceleration(sample.timestampNs)
         val gnssAccelMps2 = (fallbackG ?: 0f) * GRAVITY
-        val gyro = gyroHistory.lastOrNull { sample.timestampNs - it.timestampNs in 0L..100_000_000L }
-        val gyroFresh = gyro != null
+        val gyro = gyroHistory.lastOrNull { sample.timestampNs - it.timestampNs in 0L..250_000_000L }
+        val gyroFresh = gyro != null || !sensorManager.isSensorAvailable(Sensor.TYPE_GYROSCOPE)
         val aEarth = attitudeCompensator.update(
             rawAccelDev = rawDev,
             unbiasedGyroDev = gyro?.unbiased ?: Vec3.ZERO,
@@ -455,14 +469,16 @@ class SensorFusionEngine(
         val linearDev = rawDev - earthUpDev * GRAVITY
 
         val gnss = gnssState
-        val isStationary = (freshSpeed(gnss, sample.timestampNs) ?: Float.POSITIVE_INFINITY) < 0.5f && abs(rawDev.norm() - GRAVITY) < 0.6f
-        if (isStationary && calibration.isFixedMount && calibration.isCalibrated) {
+        val isQuietMountCheck = abs(rawDev.norm() - GRAVITY) < 0.85f &&
+            (gyro?.unbiased?.norm() ?: 0f) < 0.45f &&
+            ((freshSpeed(gnss, sample.timestampNs) ?: 0f) < 0.8f || !gnss.hasPosition)
+        if (isQuietMountCheck && calibration.isFixedMount && calibration.isCalibrated) {
             if (MountingCalibrationSolver.isMountShifted(calibration, rawDev)) {
-                mountShiftCounter++
-                if (mountShiftCounter >= 50) mountShifted = true // > ~1s sustained shift while stationary
+                mountShiftCounter = (mountShiftCounter + 1).coerceAtMost(20)
+                if (mountShiftCounter >= 12) mountShifted = true // ~0.24s sustained shift
             } else {
-                mountShiftCounter = 0
-                mountShifted = false
+                mountShiftCounter = (mountShiftCounter - 2).coerceAtLeast(0)
+                if (mountShiftCounter == 0) mountShifted = false
             }
         }
 
@@ -490,7 +506,7 @@ class SensorFusionEngine(
         val rawLongG = accelLPY.update(linearVeh.y / GRAVITY, dt)
         val rawVertG = accelLPZ.update(linearVeh.z / GRAVITY, dt)
 
-        val isFixedValid = !calibrationInProgress && calibration.isFixedMount && calibration.isCalibrated && !mountShifted && mountShiftCounter == 0 && gyroFresh
+        val isFixedValid = !calibrationInProgress && calibration.isFixedMount && calibration.isCalibrated && !mountShifted && gyroFresh
         val imuTrustScale = computeImuTrustScale(gnss)
         val useInertial = isFixedValid && imuTrustScale >= 0.45f
         if (useInertial && !sustainedTracker.isImpactActive) longitudinalKalman.predict(linearVeh.y, dt, imuTrustScale)
@@ -507,7 +523,7 @@ class SensorFusionEngine(
         val impactG = linearVeh.z / GRAVITY
         val validForPeaks = useInertial && selectedLongG != null
         sustainedTracker.updateAccel(sample.timestampNs, selectedLongG ?: 0f, rawLatG, impactG, validForPeaks)
-        if (rideCalibration == calibration && sample.timestampNs >= rideStartNs) {
+        if (matchesRidePolicy() && sample.timestampNs >= rideStartNs) {
             rideTracker?.updateAccel(sample.timestampNs, selectedLongG ?: 0f, rawLatG, impactG, validForPeaks)
         }
         latG = if (isFixedValid && abs(rawLatG) >= 0.025f) rawLatG else 0f
@@ -588,14 +604,15 @@ class SensorFusionEngine(
 
     private fun handleGyro(sample: SensorSample) {
         if (sample.timestampNs <= lastGyroTsNs) return
-        val dt = if (lastGyroTsNs > 0L) (sample.timestampNs - lastGyroTsNs) / 1_000_000_000f else 0.02f
+        val rawDt = if (lastGyroTsNs > 0L) (sample.timestampNs - lastGyroTsNs) / 1_000_000_000f else 0.02f
         lastGyroTsNs = sample.timestampNs
-        if (dt > 0.15f) {
+        if (rawDt > 0.5f) {
             fusedLeanDeg = 0f
             displayLeanDeg = 0f
             gyroHistory.clear()
             return
         }
+        val dt = rawDt.coerceIn(0.002f, 0.2f)
 
         val rawGyro = Vec3(sample.x, sample.y, sample.z)
         val unbiasedDev = Vec3(
@@ -644,9 +661,11 @@ class SensorFusionEngine(
         if (canComputeLean) {
             leanHistoryBuffer.push(displayLeanDeg)
             val validLean = speed != null && speed >= 2.2f && !sustainedTracker.isImpactActive &&
-                lastAccelTsNs > 0L && sample.timestampNs - lastAccelTsNs in 0L..100_000_000L
+                lastAccelTsNs > 0L && sample.timestampNs - lastAccelTsNs in 0L..250_000_000L
             sustainedTracker.updateLean(sample.timestampNs, displayLeanDeg, validLean)
-            if (rideCalibration == calibration && sample.timestampNs >= rideStartNs && mountShiftCounter == 0) rideTracker?.updateLean(sample.timestampNs, displayLeanDeg, validLean)
+            if (matchesRidePolicy() && sample.timestampNs >= rideStartNs && !mountShifted) {
+                rideTracker?.updateLean(sample.timestampNs, displayLeanDeg, validLean)
+            }
         }
 
         publishState(force = false)
@@ -733,9 +752,10 @@ class SensorFusionEngine(
         val gnss = gnssState
         val nowNs = SystemClock.elapsedRealtimeNanos()
         val speed = freshSpeed(gnss, nowNs)
-        val accelFresh = lastAccelTsNs > 0L && nowNs - lastAccelTsNs in 0L..150_000_000L
-        val gyroFresh = lastGyroTsNs > 0L && nowNs - lastGyroTsNs in 0L..150_000_000L
-        val hasFixedMount = !calibrationInProgress && calibration.isFixedMount && calibration.isCalibrated && !mountShifted && mountShiftCounter == 0
+        val accelFresh = lastAccelTsNs > 0L && nowNs - lastAccelTsNs in 0L..450_000_000L
+        val gyroFresh = (lastGyroTsNs > 0L && nowNs - lastGyroTsNs in 0L..450_000_000L) ||
+            !sensorManager.isSensorAvailable(Sensor.TYPE_GYROSCOPE)
+        val hasFixedMount = !calibrationInProgress && calibration.isFixedMount && calibration.isCalibrated && !mountShifted
         val canComputeLean = hasFixedMount && gyroFresh && accelFresh &&
             speed != null && speed >= 2.2f && calibration.vehicleType == VehicleType.TWO_WHEELER
         val imuTrustScale = computeImuTrustScale(gnss)
@@ -832,7 +852,7 @@ class SensorFusionEngine(
                 mountShiftedWarning = mountShifted
             )
         }
-        if (rideTracker != null && rideCalibration == calibration && lastAccelTsNs >= rideStartNs &&
+        if (rideTracker != null && matchesRidePolicy() && lastAccelTsNs >= rideStartNs &&
             lastAccelTsNs > (rideObservations.lastOrNull()?.timestampNs ?: 0L)
         ) {
             if (rideObservations.size == 96) rideObservations.removeFirst()

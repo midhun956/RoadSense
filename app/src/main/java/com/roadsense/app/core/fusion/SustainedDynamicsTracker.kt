@@ -17,11 +17,11 @@ class SustainedDynamicsTracker {
     companion object {
         const val SUSTAINED_WINDOW_NS = 750_000_000L // 0.75 s
         const val LEAN_WINDOW_NS = 400_000_000L      // 0.40 s
-        private const val IMPACT_HOLD_NS = 220_000_000L
-        private const val IMPACT_VERT_G_THRESHOLD = 0.65f
+        private const val IMPACT_HOLD_NS = 160_000_000L
+        private const val IMPACT_VERT_G_THRESHOLD = 0.75f
         private const val MIN_SUSTAINED_SAMPLES = 8
         private const val MIN_LEAN_SAMPLES = 5
-        private const val MAX_GAP_NS = 150_000_000L
+        private const val MAX_GAP_NS = 450_000_000L
     }
 
     private data class AccelSample(
@@ -31,8 +31,8 @@ class SustainedDynamicsTracker {
         val valid: Boolean
     )
 
-    private val medianBufLong = FloatArray(5)
-    private val medianBufLat = FloatArray(5)
+    private val medianBufLong = FloatArray(3)
+    private val medianBufLat = FloatArray(3)
     private var medianIdx = 0
     private var medianCount = 0
 
@@ -132,15 +132,12 @@ class SustainedDynamicsTracker {
         if (cleanValid) {
             medianBufLong[medianIdx] = rawLongG
             medianBufLat[medianIdx] = rawLatG
-            medianIdx = (medianIdx + 1) % 5
-            if (medianCount < 5) medianCount++
+            medianIdx = (medianIdx + 1) % 3
+            if (medianCount < 3) medianCount++
             filteredLongG = medianOf(medianBufLong, medianCount)
             filteredLatG = medianOf(medianBufLat, medianCount)
             if (filteredLongG > (instantaneousPeakAccelG ?: 0f)) instantaneousPeakAccelG = filteredLongG
             if (-filteredLongG > (instantaneousPeakBrakingG ?: 0f)) instantaneousPeakBrakingG = -filteredLongG
-        } else {
-            medianCount = 0
-            medianIdx = 0
         }
         accelWindow.addLast(AccelSample(tsNs, filteredLongG, filteredLatG, cleanValid))
         val mean = average(accelWindow, tsNs - SUSTAINED_WINDOW_NS, MIN_SUSTAINED_SAMPLES)
@@ -176,22 +173,24 @@ class SustainedDynamicsTracker {
 
     private fun average(window: ArrayDeque<AccelSample>, cutoff: Long, minSamples: Int): Pair<Float, Float>? {
         while (window.size > 1 && window[1].tsNs <= cutoff) window.removeFirst()
-        if (window.first().tsNs > cutoff || !window.last().valid) return null
+        if (window.size < minSamples || window.first().tsNs > cutoff) return null
+        val spanNs = window.last().tsNs - cutoff
+        if (spanNs <= 0L) return null
         var validTime = 0L
-        var validSamples = 1
+        var validSamples = if (window.first().valid) 1 else 0
         var longitudinal = 0.0
         var lateral = 0.0
         for (index in 1 until window.size) {
             val previous = window[index - 1]
             val current = window[index]
             if (!previous.valid || !current.valid) continue
-            val duration = current.tsNs - maxOf(previous.tsNs, cutoff)
+            val duration = (current.tsNs - maxOf(previous.tsNs, cutoff)).coerceAtLeast(0L)
             validTime += duration
             validSamples++
             longitudinal += (previous.longG + current.longG) * 0.5 * duration
             lateral += (previous.latG + current.latG) * 0.5 * duration
         }
-        if (validTime < (window.last().tsNs - cutoff) * 0.75 || validSamples < minSamples) return null
+        if (validTime < spanNs * 0.65 || validSamples < minSamples) return null
         return (longitudinal / validTime).toFloat() to (lateral / validTime).toFloat()
     }
 

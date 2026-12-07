@@ -70,7 +70,8 @@ class RoadIntelligenceEngine(
         private const val CONSUMER_ID = "RoadIntelligenceEngine"
         private const val RMS_WINDOW_NS = 1_000_000_000L
         private const val MIN_WINDOWS_FOR_COMFORT = 10
-        private const val IMPACT_CAPTURE_NS = 320_000_000L
+        private const val IMPACT_CAPTURE_NS = 220_000_000L
+        private const val MIN_EVENT_COOLDOWN_NS = 800_000_000L
     }
 
     private val _summary = MutableStateFlow(RoadIntelligenceSummary())
@@ -83,8 +84,8 @@ class RoadIntelligenceEngine(
     private var qDevToVeh = Quaternion.IDENTITY
 
     private val highPassVert = HighPassFilter(cutoffHz = 1.5f)
-    private val lowPassVert = LowPassFilter(cutoffHz = 10.0f)
-    private val lowPassLong = LowPassFilter(cutoffHz = 2.0f)
+    private val lowPassVert = LowPassFilter(cutoffHz = 18.0f)
+    private val lowPassLong = LowPassFilter(cutoffHz = 3.0f)
 
     private val impactWaveform = FloatRingBuffer(36)
     private val gnssHistory = ArrayDeque<GnssLocationSample>(16)
@@ -124,6 +125,8 @@ class RoadIntelligenceEngine(
     fun start(policy: MountingCalibration, startNs: Long, isMountStable: () -> Boolean) {
         mountStable = isMountStable
         recordingCalibration = policy
+        calibration = policy
+        qDevToVeh = Quaternion(policy.qx, policy.qy, policy.qz, policy.qw).normalized()
         recordingSinceNs = startNs
         if (sensorJob != null) return
         sensorManager.subscribe(
@@ -201,10 +204,14 @@ class RoadIntelligenceEngine(
 
     @Synchronized
     private fun processAccel(sample: SensorSample) {
-        if (recordingCalibration != calibration || sample.timestampNs < recordingSinceNs || mountStable?.invoke() != true) {
-            windowStartNs = 0L
-            windowSumSq = 0.0
-            windowSampleCount = 0
+        val recCal = recordingCalibration ?: return
+        val sameMountPolicy = calibration.isFixedMount && calibration.isCalibrated &&
+            calibration.mountType == recCal.mountType && calibration.vehicleType == recCal.vehicleType
+        if (!sameMountPolicy || sample.timestampNs < recordingSinceNs) {
+            return
+        }
+        // Only pause (without wiping accumulated ride windows!) if mount shift is genuinely confirmed
+        if (mountStable?.invoke() == false) {
             capturingImpact = false
             return
         }
@@ -213,7 +220,8 @@ class RoadIntelligenceEngine(
         if (dt <= 0f || dt > 0.5f) return
 
         val gnss = gnssEngine.gnssState.value
-        if (!gnss.hasPosition || !gnss.hasSpeed || gnss.freshness != com.roadsense.app.core.model.GnssFreshness.FRESH || gnss.speedMs < 2.8f || !calibration.isFixedMount || !calibration.isCalibrated) {
+        val speedOk = (gnss.hasSpeed && gnss.speedMs >= 1.4f) || (!gnss.hasSpeed && gnss.hasPosition)
+        if (!gnss.hasPosition || gnss.freshness == com.roadsense.app.core.model.GnssFreshness.UNAVAILABLE || !speedOk) {
             return
         }
 
@@ -226,18 +234,18 @@ class RoadIntelligenceEngine(
 
         impactWaveform.push(vertG)
 
-        val idleBaselineG = (calibration.idleVibrationRms / GRAVITY).coerceIn(0f, 0.20f)
-        val accelVibrationMarginG = (abs(longG) * 0.25f).coerceIn(0f, 0.15f)
+        val idleBaselineG = (calibration.idleVibrationRms / GRAVITY).coerceIn(0f, 0.15f)
+        val accelVibrationMarginG = (abs(longG) * 0.18f).coerceIn(0f, 0.12f)
         val effectiveBaselineG = idleBaselineG + accelVibrationMarginG
         val excessVertG = (abs(vertG) - effectiveBaselineG).coerceAtLeast(0f)
 
         val isTwoWheeler = calibration.vehicleType == VehicleType.TWO_WHEELER
-        val bumpThreshG = if (isTwoWheeler) 0.85f else 0.62f
-        val isTransientImpulse = excessVertG > (currentRmsG * 2.3f).coerceAtLeast(bumpThreshG)
+        val bumpThreshG = if (isTwoWheeler) 0.52f else 0.40f
+        val isTransientImpulse = excessVertG > (currentRmsG * 2.0f).coerceAtLeast(bumpThreshG)
 
         // Start or continue multi-sample impact waveform capture
         if (!capturingImpact && excessVertG >= bumpThreshG && isTransientImpulse &&
-            (sample.timestampNs - lastEventNs) > 1_500_000_000L
+            (lastEventNs == 0L || (sample.timestampNs - lastEventNs) > MIN_EVENT_COOLDOWN_NS)
         ) {
             capturingImpact = true
             impactStartNs = sample.timestampNs
@@ -331,12 +339,12 @@ class RoadIntelligenceEngine(
         durationMs: Int,
         isTwoWheeler: Boolean
     ): RoadEventType {
-        val potholeThreshG = if (isTwoWheeler) 1.35f else 1.00f
-        val breakerThreshG = if (isTwoWheeler) 1.15f else 0.85f
+        val potholeThreshG = if (isTwoWheeler) 0.85f else 0.65f
+        val breakerThreshG = if (isTwoWheeler) 0.68f else 0.52f
         return when {
             negPeakG >= potholeThreshG && negPeakG > posPeakG * 1.15f -> RoadEventType.POTHOLE
-            posPeakG >= breakerThreshG && durationMs >= 160 -> RoadEventType.SPEED_BREAKER
-            posPeakG >= 0.6f || negPeakG >= 0.6f -> RoadEventType.BUMP
+            posPeakG >= breakerThreshG && durationMs >= 100 -> RoadEventType.SPEED_BREAKER
+            posPeakG >= 0.45f || negPeakG >= 0.45f -> RoadEventType.BUMP
             else -> RoadEventType.UNKNOWN_IMPACT
         }
     }
