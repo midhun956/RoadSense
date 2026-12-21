@@ -502,7 +502,7 @@ private fun RoadViewDashboard(
 ) {
     val palette = LocalRoadSensePalette.current
     var is3d by remember(allow3dMap, settings.prefer3dMap) { mutableStateOf(allow3dMap && settings.prefer3dMap) }
-    var headingUp by remember { mutableStateOf(false) }
+    var headingUp by remember { mutableStateOf(true) }
     var follow by remember { mutableStateOf(true) }
     var zoomCounter by remember { mutableIntStateOf(0) }
     var zoomRequest by remember { mutableStateOf<Pair<Int, Double>?>(null) }
