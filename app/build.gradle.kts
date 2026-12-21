@@ -35,8 +35,8 @@ android {
         applicationId = "com.roadsense.app"
         minSdk = 29
         targetSdk = 36
-        versionCode = 4
-        versionName = "2.0.1"
+        versionCode = 5
+        versionName = "2.1.0"
         manifestPlaceholders["mapsSdkKey"] = mapsKey
         buildConfigField("boolean", "GOOGLE_MAP_CONFIGURED", mapsKey.isNotEmpty().toString())
         buildConfigField("String", "SEARCH_URL", "\"$searchUrl\"")
