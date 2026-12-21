@@ -30,7 +30,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
@@ -45,13 +44,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import com.roadsense.app.RoadSenseContainer
 import com.roadsense.app.core.model.RoadSurfaceQuality
+import com.roadsense.app.core.model.UnitSystem
 import com.roadsense.app.data.db.FuelLogEntity
 import com.roadsense.app.data.db.RideEntity
 import com.roadsense.app.data.db.RoadEventEntity
@@ -77,7 +76,8 @@ import java.util.Locale
 fun RidesScreen(
     container: RoadSenseContainer,
     rides: List<RideEntity>,
-    fuelLogs: List<FuelLogEntity>
+    fuelLogs: List<FuelLogEntity>,
+    unitSystem: UnitSystem = UnitSystem.METRIC
 ) {
     val palette = LocalRoadSensePalette.current
     var selectedRide by remember { mutableStateOf<RideEntity?>(null) }
@@ -117,7 +117,7 @@ fun RidesScreen(
             }
 
             if (showFuelSheet) {
-                FuelLogSection(container = container, fuelLogs = fuelLogs)
+                FuelLogSection(container = container, fuelLogs = fuelLogs, unitSystem = unitSystem)
             }
 
             // Monthly Summary Card
@@ -543,6 +543,12 @@ private fun RideDetailView(
                     scope.launch(Dispatchers.IO) {
                         val file = File(context.cacheDir, "ride_${ride.id}.csv")
                         FileOutputStream(file).use { RideExporter.exportCsv(points, it) }
+                        val intent = Intent(Intent.ACTION_SEND).apply {
+                            type = "text/csv"
+                            putExtra(Intent.EXTRA_STREAM, FileProvider.getUriForFile(context, "${context.packageName}.provider", file))
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                        runCatching { context.startActivity(Intent.createChooser(intent, "Export CSV")) }
                     }
                 },
                 colors = ButtonDefaults.buttonColors(containerColor = palette.surfaceElevated, contentColor = palette.textPrimary),
@@ -552,69 +558,6 @@ private fun RideDetailView(
                 Icon(Icons.Outlined.FileDownload, contentDescription = null)
                 Spacer(modifier = Modifier.width(6.dp))
                 Text("CSV")
-            }
-        }
-    }
-}
-
-@Composable
-private fun FuelLogSection(container: RoadSenseContainer, fuelLogs: List<FuelLogEntity>) {
-    val palette = LocalRoadSensePalette.current
-    val scope = rememberCoroutineScope()
-    var odoText by remember { mutableStateOf("") }
-    var litersText by remember { mutableStateOf("") }
-
-    RoadSenseCard(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)) {
-        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("MANUAL FUEL LOG", style = MaterialTheme.typography.labelSmall, color = palette.accent)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(
-                    value = odoText,
-                    onValueChange = { odoText = it },
-                    label = { Text("Odo (km)") },
-                    modifier = Modifier.weight(1f),
-                    singleLine = true
-                )
-                OutlinedTextField(
-                    value = litersText,
-                    onValueChange = { litersText = it },
-                    label = { Text("Liters") },
-                    modifier = Modifier.weight(1f),
-                    singleLine = true
-                )
-            }
-            Button(
-                onClick = {
-                    val odo = odoText.toDoubleOrNull() ?: return@Button
-                    val liters = litersText.toFloatOrNull() ?: return@Button
-                    scope.launch(Dispatchers.IO) {
-                        container.database.fuelLogDao().insertFuelLog(
-                            FuelLogEntity(
-                                timestampMs = System.currentTimeMillis(),
-                                odometerKm = odo,
-                                liters = liters,
-                                pricePerLiter = 0f,
-                                totalCost = 0f
-                            )
-                        )
-                    }
-                    odoText = ""
-                    litersText = ""
-                },
-                colors = ButtonDefaults.buttonColors(containerColor = palette.accent, contentColor = Color.Black)
-            ) {
-                Text("Save Entry", fontWeight = FontWeight.Bold)
-            }
-            if (fuelLogs.size >= 2) {
-                val latest = fuelLogs[0]
-                val prev = fuelLogs[1]
-                val km = (latest.odometerKm - prev.odometerKm).coerceAtLeast(0.0)
-                val kmPerL = if (latest.liters > 0f) km / latest.liters else 0.0
-                Text(
-                    text = String.format(Locale.US, "Last efficiency: %.1f km/L (%.1f km)", kmPerL, km),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = palette.normal
-                )
             }
         }
     }

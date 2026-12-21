@@ -54,6 +54,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -181,6 +182,7 @@ fun CockpitScreen(
                     maxMapFps = maxMapFps
                 )
                 CockpitMode.HYBRID -> HybridDashboard(
+                    container = container,
                     settings = settings,
                     gnss = gnss,
                     basicGnss = basicGnss,
@@ -502,7 +504,7 @@ private fun RoadViewDashboard(
 ) {
     val palette = LocalRoadSensePalette.current
     var is3d by remember(allow3dMap, settings.prefer3dMap) { mutableStateOf(allow3dMap && settings.prefer3dMap) }
-    var headingUp by remember { mutableStateOf(true) }
+    var headingUp by rememberSaveable { mutableStateOf(true) }
     var follow by remember { mutableStateOf(true) }
     var zoomCounter by remember { mutableIntStateOf(0) }
     var zoomRequest by remember { mutableStateOf<Pair<Int, Double>?>(null) }
@@ -690,6 +692,7 @@ private fun RoadViewDashboard(
 
 @Composable
 private fun HybridDashboard(
+    container: RoadSenseContainer,
     settings: UserSettings,
     gnss: GnssState,
     basicGnss: BasicGnssTelemetry = BasicGnssTelemetry(),
@@ -702,6 +705,8 @@ private fun HybridDashboard(
     isLandscape: Boolean
 ) {
     val palette = LocalRoadSensePalette.current
+    val hasGoogleKey by container.apiKeyVault.hasKey.collectAsStateWithLifecycle()
+    val useGoogleIdleMap = settings.googleNavigationEnabled && hasGoogleKey && container.googleMapAvailable
     val isImperial = settings.unitSystem == UnitSystem.IMPERIAL
     val rawSpeedKmh = basicGnss.speedKmh.takeIf { basicGnss.freshness == com.roadsense.app.core.model.GnssFreshness.FRESH }
     val speedVal = rawSpeedKmh?.let { if (isImperial) it * 0.621371f else it }
@@ -794,7 +799,7 @@ private fun HybridDashboard(
                 routePoints = routePoints,
                 navRoute = navState.activeRoute,
                 nearbyPlaces = navState.nearbyPlaces,
-                googleIdleMap = settings.googleNavigationEnabled && navState.nearbyPlaces.isNotEmpty(),
+                googleIdleMap = useGoogleIdleMap,
                 modifier = Modifier
                     .weight(0.58f)
                     .fillMaxHeight()
@@ -832,7 +837,7 @@ private fun HybridDashboard(
                     routePoints = routePoints,
                     navRoute = navState.activeRoute,
                     nearbyPlaces = navState.nearbyPlaces,
-                    googleIdleMap = settings.googleNavigationEnabled && navState.nearbyPlaces.isNotEmpty(),
+                    googleIdleMap = useGoogleIdleMap,
                     modifier = Modifier.fillMaxSize()
                 )
                 RoadSenseCard(modifier = Modifier.align(Alignment.TopStart).padding(12.dp)) {

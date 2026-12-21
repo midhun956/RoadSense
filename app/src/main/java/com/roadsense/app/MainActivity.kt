@@ -416,7 +416,8 @@ class MainActivity : ComponentActivity() {
                             RoadSenseTab.RIDES -> RidesScreen(
                                 container = container,
                                 rides = rides,
-                                fuelLogs = fuelLogs
+                                fuelLogs = fuelLogs,
+                                unitSystem = settings.unitSystem
                             )
                             RoadSenseTab.SETTINGS -> SettingsScreen(
                                 container = container,

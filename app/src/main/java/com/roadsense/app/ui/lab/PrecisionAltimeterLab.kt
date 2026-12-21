@@ -430,19 +430,21 @@ fun PrecisionAltimeterLabView(
             )
         }
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            val relDelta = if (relativeRefM != null && (filteredElevM.takeIf { fresh && rawAltitude != null && selectedReference == previousReference }) != null) {
-                (filteredElevM.takeIf { fresh && rawAltitude != null && selectedReference == previousReference })!! - relativeRefM!!
-            } else null
+            val activeFilteredM = filteredElevM.takeIf { fresh && rawAltitude != null && selectedReference == previousReference }
+            val refM = relativeRefM
+            val relDelta = if (refM != null && activeFilteredM != null) activeFilteredM - refM else null
             TelemetryCard(
                 label = "Relative Change",
                 value = relDelta?.let { String.format(Locale.US, "%+.1f %s", it * factor, unitLabel) } ?: "—",
-                subtitle = if (relativeRefM == null) "No ref set" else "Since zero",
+                subtitle = if (refM == null) "No ref set" else "Since zero",
                 modifier = Modifier.weight(1f)
             )
+            val minM = sessionMinM
+            val maxM = sessionMaxM
             TelemetryCard(
                 label = "Min / Max",
-                value = if (sessionMinM != null && sessionMaxM != null) {
-                    String.format(Locale.US, "%.0f / %.0f", sessionMinM!! * factor, sessionMaxM!! * factor)
+                value = if (minM != null && maxM != null) {
+                    String.format(Locale.US, "%.0f / %.0f", minM * factor, maxM * factor)
                 } else "—",
                 subtitle = unitLabel,
                 modifier = Modifier.weight(1f)
