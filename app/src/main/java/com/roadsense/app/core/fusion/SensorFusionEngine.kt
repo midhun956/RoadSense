@@ -108,9 +108,14 @@ class SensorFusionEngine(
         rideStartNs = startNs
         rideObservations.clear()
         tracker?.clearWindows()
+        if (policy != null && policy.isCalibrated && calibration != policy) {
+            calibration = policy
+            qDevToVeh = Quaternion(policy.qx, policy.qy, policy.qz, policy.qw).normalized()
+        }
         if (tracker != null) {
             mountShifted = false
-            mountShiftCounter = 0
+            mountShiftSinceNs = 0L
+            mountClearSinceNs = 0L
             fusedLeanDeg = 0f
             displayLeanDeg = 0f
             leanLP.reset()
@@ -189,7 +194,8 @@ class SensorFusionEngine(
     private var vertG = 0f
     private var combinedG = 0f
     private var mountShifted = false
-    private var mountShiftCounter = 0
+    private var mountShiftSinceNs = 0L
+    private var mountClearSinceNs = 0L
 
     // Elevation & gradient state
     private var lastGradLat = Double.NaN
@@ -212,13 +218,22 @@ class SensorFusionEngine(
     private fun freshSpeed(gnss: GnssState, tsNs: Long): Float? =
         gnss.speedMs.takeIf {
             gnss.hasSpeed && gnss.freshness == GnssFreshness.FRESH &&
-                tsNs - gnss.elapsedRealtimeNanos in 0L..3_500_000_000L &&
-                gnss.accuracyM < 35f && (gnss.speedAccuracyMps ?: 0.8f) in 0f..2f
+                tsNs - gnss.elapsedRealtimeNanos in -500_000_000L..3_500_000_000L &&
+                gnss.accuracyM < 35f && (gnss.speedAccuracyMps ?: 0.8f) in 0f..3.0f
         }
+
+    /** Measured fresh Doppler speed, or validated coordinate-based estimate when fresh Doppler speed is missing. */
+    private fun effectiveSpeed(gnss: GnssState, tsNs: Long): Float? {
+        freshSpeed(gnss, tsNs)?.let { return it }
+        if (gnss.freshness != GnssFreshness.FRESH) return null
+        if (tsNs - gnss.elapsedRealtimeNanos !in -500_000_000L..3_500_000_000L) return null
+        if (gnss.accuracyM >= 35f) return null
+        return gnss.estimatedSpeedMs?.takeIf { it.isFinite() && it >= 0f }
+    }
 
     private fun gnssAcceleration(tsNs: Long): Float? =
         latestGnssAccelG.takeIf {
-            tsNs - gnssDynamicsNs in 0L..2_500_000_000L &&
+            tsNs - gnssDynamicsNs in -500_000_000L..2_500_000_000L &&
                 gnssState.freshness == GnssFreshness.FRESH
         }
 
@@ -244,7 +259,8 @@ class SensorFusionEngine(
             longitudinalKalman.reset()
             dynamicAlignment.reset()
             mountShifted = false
-            mountShiftCounter = 0
+            mountShiftSinceNs = 0L
+            mountClearSinceNs = 0L
         }
     }
 
@@ -308,7 +324,16 @@ class SensorFusionEngine(
             while (true) {
                 delay(250)
                 synchronized(this@SensorFusionEngine) {
-                    if (activeConsumers.isNotEmpty()) publishState(force = true)
+                    if (activeConsumers.isNotEmpty()) {
+                        val nowNs = SystemClock.elapsedRealtimeNanos()
+                        val accelStale = lastAccelTsNs == 0L || (nowNs - lastAccelTsNs) > 3_000_000_000L
+                        val gyroStale = sensorManager.isSensorAvailable(Sensor.TYPE_GYROSCOPE) &&
+                            (lastGyroTsNs == 0L || (nowNs - lastGyroTsNs) > 3_000_000_000L)
+                        if (accelStale || gyroStale) {
+                            sensorManager.recoverStaleListeners(3_000_000_000L)
+                        }
+                        publishState(force = true)
+                    }
                 }
             }
         }
@@ -405,11 +430,12 @@ class SensorFusionEngine(
         val timestamp = gnss.elapsedRealtimeNanos
         if (gnss.freshness == GnssFreshness.FRESH && timestamp > lastObservedSpeedNs) {
             lastObservedSpeedNs = timestamp
-            val speed = freshSpeed(gnss, SystemClock.elapsedRealtimeNanos())
-            // Drop delayed observations rather than updating a newer inertial state with old speed.
-            if (speed != null && (lastAccelTsNs == 0L || abs(lastAccelTsNs - timestamp) <= 100_000_000L)) {
+            val speed = effectiveSpeed(gnss, SystemClock.elapsedRealtimeNanos())
+            // Allow realistic Android GNSS processing/dispatch latency (up to 1.0 s).
+            if (speed != null && (lastAccelTsNs == 0L || abs(lastAccelTsNs - timestamp) <= 1_000_000_000L)) {
                 if (timestamp - lastAcceptedSpeedNs > 12_000_000_000L) longitudinalKalman.reset()
-                if (longitudinalKalman.updateGnss(speed, gnss.speedAccuracyMps)) lastAcceptedSpeedNs = timestamp
+                val speedAcc = if (gnss.hasSpeed) gnss.speedAccuracyMps else 1.5f
+                if (longitudinalKalman.updateGnss(speed, speedAcc)) lastAcceptedSpeedNs = timestamp
             }
         } else if (gnss.freshness != GnssFreshness.FRESH) {
             latestGnssAccelG = null
@@ -445,6 +471,8 @@ class SensorFusionEngine(
             longitudinalKalman.reset()
             attitudeCompensator.reset()
             longitudinalAvailable = false
+            mountShiftSinceNs = 0L
+            mountClearSinceNs = 0L
             return
         }
         val dt = rawDt.coerceIn(0.002f, 0.2f)
@@ -454,8 +482,11 @@ class SensorFusionEngine(
         // Gravity compensation via adaptive Mahony quaternion attitude
         val fallbackG = gnssAcceleration(sample.timestampNs)
         val gnssAccelMps2 = (fallbackG ?: 0f) * GRAVITY
-        val gyro = gyroHistory.lastOrNull { sample.timestampNs - it.timestampNs in 0L..250_000_000L }
-        val gyroFresh = gyro != null || !sensorManager.isSensorAvailable(Sensor.TYPE_GYROSCOPE)
+        val hasGyroSensor = sensorManager.isSensorAvailable(Sensor.TYPE_GYROSCOPE)
+        val gyro = gyroHistory
+            .filter { abs(sample.timestampNs - it.timestampNs) <= 300_000_000L }
+            .minByOrNull { abs(sample.timestampNs - it.timestampNs) }
+        val gyroFresh = gyro != null || !hasGyroSensor
         val aEarth = attitudeCompensator.update(
             rawAccelDev = rawDev,
             unbiasedGyroDev = gyro?.unbiased ?: Vec3.ZERO,
@@ -469,26 +500,42 @@ class SensorFusionEngine(
         val linearDev = rawDev - earthUpDev * GRAVITY
 
         val gnss = gnssState
-        val isQuietMountCheck = abs(rawDev.norm() - GRAVITY) < 0.85f &&
-            (gyro?.unbiased?.norm() ?: 0f) < 0.45f &&
-            ((freshSpeed(gnss, sample.timestampNs) ?: 0f) < 0.8f || !gnss.hasPosition)
+        val effSpeed = effectiveSpeed(gnss, sample.timestampNs)
+        // CRITICAL: Never interpret missing GPS speed (null) as stationary (0 m/s).
+        // Only run mount-shift detection when explicitly confirmed stationary, gyro is quiet, and accel is near 1 G.
+        val confirmedStationary = effSpeed != null && effSpeed < 0.5f
+        val gyroQuiet = if (hasGyroSensor) (gyro != null && gyro.unbiased.norm() < 0.25f) else true
+        val isQuietMountCheck = abs(rawDev.norm() - GRAVITY) < 0.65f &&
+            gyroQuiet &&
+            confirmedStationary
         if (isQuietMountCheck && calibration.isFixedMount && calibration.isCalibrated) {
             if (MountingCalibrationSolver.isMountShifted(calibration, rawDev)) {
-                mountShiftCounter = (mountShiftCounter + 1).coerceAtMost(20)
-                if (mountShiftCounter >= 12) mountShifted = true // ~0.24s sustained shift
+                mountClearSinceNs = 0L
+                if (mountShiftSinceNs == 0L) mountShiftSinceNs = sample.timestampNs
+                if (sample.timestampNs - mountShiftSinceNs >= 1_000_000_000L) {
+                    mountShifted = true // >= 1.0 s sustained shift while confirmed stationary
+                }
             } else {
-                mountShiftCounter = (mountShiftCounter - 2).coerceAtLeast(0)
-                if (mountShiftCounter == 0) mountShifted = false
+                mountShiftSinceNs = 0L
+                if (mountShifted) {
+                    if (mountClearSinceNs == 0L) mountClearSinceNs = sample.timestampNs
+                    if (sample.timestampNs - mountClearSinceNs >= 300_000_000L) {
+                        mountShifted = false
+                    }
+                }
             }
+        } else {
+            mountShiftSinceNs = 0L
+            mountClearSinceNs = 0L
         }
 
         // Dynamic forward-axis alignment during clean straight-line driving
-        if (calibration.isFixedMount && calibration.isCalibrated && gnss.freshness == GnssFreshness.FRESH) {
+        if (calibration.isFixedMount && calibration.isCalibrated && effSpeed != null && gnss.freshness == GnssFreshness.FRESH) {
             val aligned = dynamicAlignment.addSample(
                 linearAccelDevice = linearDev,
                 earthUpInDevice = earthUpDev,
                 gnssAccelMps2 = gnssAccelMps2,
-                gnssSpeedMs = gnss.speedMs,
+                gnssSpeedMs = effSpeed,
                 yawRateRadSec = currentYawRateRadSec,
                 impactActive = sustainedTracker.isImpactActive
             )
@@ -507,7 +554,7 @@ class SensorFusionEngine(
         val rawVertG = accelLPZ.update(linearVeh.z / GRAVITY, dt)
 
         val isFixedValid = !calibrationInProgress && calibration.isFixedMount && calibration.isCalibrated && !mountShifted && gyroFresh
-        val imuTrustScale = computeImuTrustScale(gnss)
+        val imuTrustScale = computeImuTrustScale(effSpeed)
         val useInertial = isFixedValid && imuTrustScale >= 0.45f
         if (useInertial && !sustainedTracker.isImpactActive) longitudinalKalman.predict(linearVeh.y, dt, imuTrustScale)
 
@@ -547,7 +594,7 @@ class SensorFusionEngine(
                     wallTimeMs = System.currentTimeMillis(),
                     lat = if (gnss.hasPosition) gnss.latitude else null,
                     lon = if (gnss.hasPosition) gnss.longitude else null,
-                    gnssSpeedMs = if (gnss.hasSpeed) gnss.speedMs else null,
+                    gnssSpeedMs = if (gnss.hasSpeed) gnss.speedMs else gnss.estimatedSpeedMs,
                     gnssSpeedAccMps = gnss.speedAccuracyMps,
                     gnssAccelEstG = fallbackG,
                     rawAccelX = rawDev.x,
@@ -592,7 +639,7 @@ class SensorFusionEngine(
                     gnssTimestampNs = gnss.elapsedRealtimeNanos.takeIf { it > 0L },
                     barometerTimestampNs = lastBaroNs.takeIf { it > 0L },
                     gyroAligned = gyroFresh,
-                    gnssAligned = freshSpeed(gnss, sample.timestampNs) != null,
+                    gnssAligned = effSpeed != null,
                     droppedSensorCallbacks = sensorManager.droppedSampleCount,
                     droppedGnssFixes = gnssEngine.droppedSampleCount
                 )
@@ -635,7 +682,7 @@ class SensorFusionEngine(
         }
 
         val gnss = gnssState
-        val speed = freshSpeed(gnss, sample.timestampNs)
+        val speed = effectiveSpeed(gnss, sample.timestampNs)
         val canComputeLean = !calibrationInProgress && calibration.vehicleType == VehicleType.TWO_WHEELER &&
             calibration.isCalibrated &&
             calibration.isFixedMount &&
@@ -661,7 +708,7 @@ class SensorFusionEngine(
         if (canComputeLean) {
             leanHistoryBuffer.push(displayLeanDeg)
             val validLean = speed != null && speed >= 2.2f && !sustainedTracker.isImpactActive &&
-                lastAccelTsNs > 0L && sample.timestampNs - lastAccelTsNs in 0L..250_000_000L
+                lastAccelTsNs > 0L && abs(sample.timestampNs - lastAccelTsNs) <= 350_000_000L
             sustainedTracker.updateLean(sample.timestampNs, displayLeanDeg, validLean)
             if (matchesRidePolicy() && sample.timestampNs >= rideStartNs && !mountShifted) {
                 rideTracker?.updateLean(sample.timestampNs, displayLeanDeg, validLean)
@@ -723,14 +770,14 @@ class SensorFusionEngine(
         publishState(force = false)
     }
 
-    private fun computeImuTrustScale(gnss: GnssState): Float {
+    private fun computeImuTrustScale(effectiveSpeedMs: Float?): Float {
         if (!calibration.isFixedMount || !calibration.isCalibrated || mountShifted) return 0.1f
         var trust = 1.0f
         if (calibration.mountType == MountType.HANDLEBAR) {
             // Handlebar steering & fork flex reduce IMU longitudinal/lateral trust
             trust *= 0.72f
-            if (gnss.speedMs < 4.0f && abs(currentYawRateDegSec) > 15f) {
-                trust *= 0.4f // low-speed steering maneuver
+            if (effectiveSpeedMs != null && effectiveSpeedMs < 4.0f && abs(currentYawRateDegSec) > 15f) {
+                trust *= 0.4f // confirmed low-speed steering maneuver
             }
         }
         if (!dynamicAlignment.isAligned) trust *= 0.75f
@@ -751,48 +798,84 @@ class SensorFusionEngine(
 
         val gnss = gnssState
         val nowNs = SystemClock.elapsedRealtimeNanos()
-        val speed = freshSpeed(gnss, nowNs)
-        val accelFresh = lastAccelTsNs > 0L && nowNs - lastAccelTsNs in 0L..450_000_000L
-        val gyroFresh = (lastGyroTsNs > 0L && nowNs - lastGyroTsNs in 0L..450_000_000L) ||
-            !sensorManager.isSensorAvailable(Sensor.TYPE_GYROSCOPE)
+        val measuredSpeed = freshSpeed(gnss, nowNs)
+        val effSpeed = effectiveSpeed(gnss, nowNs)
+        val hasAccelSensor = sensorManager.isSensorAvailable(Sensor.TYPE_ACCELEROMETER)
+        val hasGyroSensor = sensorManager.isSensorAvailable(Sensor.TYPE_GYROSCOPE)
+        val blockedByPower = sensorManager.isSensorBlockedByPowerPolicy(Sensor.TYPE_ACCELEROMETER, 50)
+        val accelFresh = lastAccelTsNs > 0L && nowNs - lastAccelTsNs in -500_000_000L..800_000_000L
+        val gyroFresh = (lastGyroTsNs > 0L && nowNs - lastGyroTsNs in -500_000_000L..800_000_000L) || !hasGyroSensor
         val hasFixedMount = !calibrationInProgress && calibration.isFixedMount && calibration.isCalibrated && !mountShifted
         val canComputeLean = hasFixedMount && gyroFresh && accelFresh &&
-            speed != null && speed >= 2.2f && calibration.vehicleType == VehicleType.TWO_WHEELER
-        val imuTrustScale = computeImuTrustScale(gnss)
+            effSpeed != null && effSpeed >= 2.2f && calibration.vehicleType == VehicleType.TWO_WHEELER
+        val imuTrustScale = computeImuTrustScale(effSpeed)
         val dynConf = computeDynamicsConfidence(gnss, imuTrustScale)
-        val inertialSpeed = speed == null && hasFixedMount && accelFresh && gyroFresh &&
+        val inertialSpeed = effSpeed == null && hasFixedMount && accelFresh && gyroFresh &&
             imuTrustScale >= 0.45f && longitudinalKalman.isInitialized &&
-            lastAcceptedSpeedNs > 0L && nowNs - lastAcceptedSpeedNs in 0L..12_000_000_000L &&
-            gnss.freshness in setOf(GnssFreshness.STALE, GnssFreshness.LOST)
+            lastAcceptedSpeedNs > 0L && nowNs - lastAcceptedSpeedNs in -500_000_000L..12_000_000_000L
         val fallbackLong = gnssAcceleration(nowNs)
-        val validImu = hasFixedMount && accelFresh && gyroFresh && !sustainedTracker.isImpactActive
+        // Keep live G-force readings visible during brief road impacts (sustained peaks are gated separately).
+        val validImu = hasFixedMount && accelFresh && gyroFresh
         val altitudeFresh = latestElevationTsNs == gnss.elapsedRealtimeNanos && gnss.altitudeM != null && gnss.freshness == GnssFreshness.FRESH &&
-            nowNs - gnss.elapsedRealtimeNanos in 0L..3_500_000_000L
+            nowNs - gnss.elapsedRealtimeNanos in -500_000_000L..3_500_000_000L
+
+        val baseMountReason: String? = when {
+            !calibration.isFixedMount -> "Pocket mode — mount phone"
+            !calibration.isCalibrated -> "Not calibrated — calibrate in Settings"
+            calibrationInProgress -> "Calibrating mount…"
+            mountShifted -> "Mount shift detected — recalibrate"
+            !hasAccelSensor -> "No accelerometer sensor"
+            blockedByPower -> "Disabled by power saver"
+            !accelFresh -> "Waiting for IMU — recovering"
+            !gyroFresh -> "Gyroscope stale — recovering"
+            else -> null
+        }
 
         val mountAvail = when {
             !calibration.isFixedMount -> AvailabilityState.REQUIRES_FIXED_MOUNT
-            !calibration.isCalibrated -> AvailabilityState.UNCALIBRATED
-            mountShifted -> AvailabilityState.UNCALIBRATED
+            !calibration.isCalibrated || mountShifted -> AvailabilityState.UNCALIBRATED
+            !hasAccelSensor -> AvailabilityState.UNSUPPORTED_HARDWARE
+            blockedByPower -> AvailabilityState.DISABLED_BY_POWER_POLICY
+            !accelFresh || !gyroFresh -> AvailabilityState.STALE
             else -> AvailabilityState.AVAILABLE
         }
         val leanAvail = when {
             !calibration.isFixedMount -> AvailabilityState.REQUIRES_FIXED_MOUNT
             !calibration.isCalibrated || mountShifted -> AvailabilityState.UNCALIBRATED
             calibration.vehicleType != VehicleType.TWO_WHEELER -> AvailabilityState.UNAVAILABLE
-            gnss.speedMs < 2.2f -> AvailabilityState.LOW_CONFIDENCE
+            !hasAccelSensor || !hasGyroSensor -> AvailabilityState.UNSUPPORTED_HARDWARE
+            blockedByPower -> AvailabilityState.DISABLED_BY_POWER_POLICY
+            !accelFresh || !gyroFresh -> AvailabilityState.STALE
+            effSpeed == null -> AvailabilityState.INSUFFICIENT_DATA
+            effSpeed < 2.2f -> AvailabilityState.LOW_CONFIDENCE
             else -> AvailabilityState.ESTIMATED
+        }
+        val leanReason: String? = when {
+            canComputeLean -> null
+            !calibration.isFixedMount -> "Pocket mode — mount phone"
+            !calibration.isCalibrated -> "Not calibrated — calibrate in Settings"
+            calibrationInProgress -> "Calibrating mount…"
+            mountShifted -> "Mount shift detected — recalibrate"
+            calibration.vehicleType != VehicleType.TWO_WHEELER -> "Two-wheeler only"
+            !hasAccelSensor || !hasGyroSensor -> "Requires accelerometer & gyroscope"
+            blockedByPower -> "Disabled by power saver"
+            !accelFresh || !gyroFresh -> "IMU stale — recovering"
+            gnss.freshness == GnssFreshness.LOST -> "GPS signal lost"
+            !gnss.hasPosition -> "Waiting for GPS fix"
+            effSpeed == null -> "Waiting for speed data"
+            effSpeed < 2.2f -> "Ride above 8 km/h"
+            else -> "Waiting for telemetry"
         }
         val leanConf = when {
             !canComputeLean -> MeasurementConfidence.UNAVAILABLE
-            gnss.speedMs < 2.2f -> MeasurementConfidence.LOW
             calibration.mountType == MountType.HANDLEBAR && abs(currentYawRateDegSec) > 20f -> MeasurementConfidence.LOW
-            gnss.accuracyM < 12f -> MeasurementConfidence.MEDIUM
+            gnss.accuracyM < 12f && measuredSpeed != null -> MeasurementConfidence.MEDIUM
             else -> MeasurementConfidence.LOW
         }
         val headingSource = when {
-            speed != null && speed > 1.5f && gnss.hasBearing -> HeadingSource.GNSS_COURSE
-            compassInitialized && nowNs - lastRotTsNs in 0L..1_000_000_000L && hasMagneticHeading -> HeadingSource.MAGNETIC_NORTH
-            compassInitialized && nowNs - lastRotTsNs in 0L..1_000_000_000L -> HeadingSource.RELATIVE_GYRO
+            effSpeed != null && effSpeed > 1.5f && gnss.hasBearing -> HeadingSource.GNSS_COURSE
+            compassInitialized && nowNs - lastRotTsNs in -500_000_000L..1_500_000_000L && hasMagneticHeading -> HeadingSource.MAGNETIC_NORTH
+            compassInitialized && nowNs - lastRotTsNs in -500_000_000L..1_500_000_000L -> HeadingSource.RELATIVE_GYRO
             else -> HeadingSource.UNAVAILABLE
         }
         val heading = when (headingSource) {
@@ -803,9 +886,10 @@ class SensorFusionEngine(
 
         _dynamics.update { cur ->
             cur.copy(
-                speedKmh = speed?.times(3.6f) ?: if (inertialSpeed) longitudinalKalman.velocityMs * 3.6f else null,
+                speedKmh = effSpeed?.times(3.6f) ?: if (inertialSpeed) longitudinalKalman.velocityMs * 3.6f else null,
                 speedSource = when {
-                    speed != null -> MeasurementSource.DIRECT_HARDWARE
+                    measuredSpeed != null -> MeasurementSource.DIRECT_HARDWARE
+                    effSpeed != null -> MeasurementSource.GNSS_ESTIMATE
                     inertialSpeed -> MeasurementSource.EXPERIMENTAL_ESTIMATE
                     else -> MeasurementSource.UNAVAILABLE
                 },
@@ -819,9 +903,11 @@ class SensorFusionEngine(
                 leanConfidence = leanConf,
                 leanAvailability = leanAvail,
                 leanSource = if (canComputeLean) MeasurementSource.EXPERIMENTAL_ESTIMATE else MeasurementSource.UNAVAILABLE,
+                leanUnavailableReason = leanReason,
                 rollDeg = if (hasFixedMount) currentRollDeg else null,
                 pitchDeg = if (hasFixedMount) currentPitchDeg else null,
                 horizonAvailability = mountAvail,
+                horizonUnavailableReason = baseMountReason,
                 yawRateDegPerSec = if (hasFixedMount && gyroFresh) currentYawRateDegSec else null,
                 lateralG = if (validImu) latG else null,
                 longitudinalG = if (validImu && longitudinalAvailable && imuTrustScale >= 0.45f) longG else fallbackLong.takeIf { calibration.isFixedMount },
@@ -833,12 +919,13 @@ class SensorFusionEngine(
                     calibration.isFixedMount && fallbackLong != null -> MeasurementSource.GNSS_ESTIMATE
                     else -> MeasurementSource.UNAVAILABLE
                 },
+                gForceUnavailableReason = baseMountReason,
                 peakAccelG = if (hasFixedMount) sustainedTracker.sustainedPeakAccelG else null,
                 peakBrakingG = if (hasFixedMount) sustainedTracker.sustainedPeakBrakingG else null,
                 peakLateralG = if (hasFixedMount) sustainedTracker.sustainedPeakLateralG else null,
                 instantaneousPeakAccelG = if (hasFixedMount) sustainedTracker.instantaneousPeakAccelG else null,
                 instantaneousPeakBrakingG = if (hasFixedMount) sustainedTracker.instantaneousPeakBrakingG else null,
-                sustainedLongG = sustainedTracker.sustainedLongG.takeIf { validImu },
+                sustainedLongG = sustainedTracker.sustainedLongG.takeIf { validImu && !sustainedTracker.isImpactActive },
                 impactActive = accelFresh && sustainedTracker.isImpactActive,
                 estimatedInertialBiasMps2 = if (hasFixedMount && longitudinalKalman.isInitialized) longitudinalKalman.biasMps2 else null,
                 gnssAccelEstG = fallbackLong,
@@ -849,6 +936,7 @@ class SensorFusionEngine(
                 roadGradientPct = latestGradPct.takeIf { altitudeFresh },
                 gradientConfidence = latestGradConf,
                 gradientAvailability = latestGradAvail,
+                roadSurfaceUnavailableReason = baseMountReason,
                 mountShiftedWarning = mountShifted
             )
         }

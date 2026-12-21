@@ -331,7 +331,14 @@ class MainActivity : ComponentActivity() {
                                 val basicGnss by container.gnssEngine.basicTelemetry.collectAsStateWithLifecycle()
                                 val dynamics by container.sensorFusionEngine.dynamics.collectAsStateWithLifecycle()
                                 val roadSummary by container.roadIntelligenceEngine.summary.collectAsStateWithLifecycle()
-                                val liveDynamics = dynamics.copy(roadSurface = roadSummary.currentSurface)
+                                val liveDynamics = dynamics.copy(
+                                    roadSurface = roadSummary.currentSurface,
+                                    roadSurfaceAvailability = if (roadSummary.currentSurface != com.roadsense.app.core.model.RoadSurfaceQuality.UNKNOWN) {
+                                        com.roadsense.app.core.model.AvailabilityState.ESTIMATED
+                                    } else {
+                                        dynamics.roadSurfaceAvailability
+                                    }
+                                )
                                 CockpitScreen(
                                     onImportDestination = ::openImport,
                                     mode = cockpitMode,
@@ -377,7 +384,14 @@ class MainActivity : ComponentActivity() {
                                 val gnss by container.gnssEngine.gnssState.collectAsStateWithLifecycle()
                                 val dynamics by container.sensorFusionEngine.dynamics.collectAsStateWithLifecycle()
                                 val roadSummary by container.roadIntelligenceEngine.summary.collectAsStateWithLifecycle()
-                                val liveDynamics = dynamics.copy(roadSurface = roadSummary.currentSurface)
+                                val liveDynamics = dynamics.copy(
+                                    roadSurface = roadSummary.currentSurface,
+                                    roadSurfaceAvailability = if (roadSummary.currentSurface != com.roadsense.app.core.model.RoadSurfaceQuality.UNKNOWN) {
+                                        com.roadsense.app.core.model.AvailabilityState.ESTIMATED
+                                    } else {
+                                        dynamics.roadSurfaceAvailability
+                                    }
+                                )
                                 RoadScreen(
                                     gnss = gnss,
                                     dynamics = liveDynamics,

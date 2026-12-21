@@ -247,7 +247,13 @@ private fun VehicleDynamicsView(
                         color = palette.textPrimary
                     )
                     Text(
-                        text = if (leanVal == null) "Requires fixed mount" else if (vehicleType == VehicleType.TWO_WHEELER) "$dir lean (${dynamics.leanConfidence.name})" else "Body roll",
+                        text = if (leanVal == null) {
+                            dynamics.leanUnavailableReason ?: "Unavailable"
+                        } else if (vehicleType == VehicleType.TWO_WHEELER) {
+                            "$dir lean (${dynamics.leanConfidence.name})"
+                        } else {
+                            "Body roll"
+                        },
                         style = MaterialTheme.typography.labelSmall,
                         color = palette.textSecondary
                     )
@@ -272,7 +278,11 @@ private fun VehicleDynamicsView(
                         color = palette.textPrimary
                     )
                     Text(
-                        text = if (dynamics.combinedG == null) "Requires fixed mount" else "Combined force",
+                        text = if (dynamics.combinedG == null) {
+                            dynamics.gForceUnavailableReason ?: "Unavailable"
+                        } else {
+                            "Combined force"
+                        },
                         style = MaterialTheme.typography.labelSmall,
                         color = palette.textSecondary
                     )
@@ -294,7 +304,8 @@ private fun VehicleDynamicsView(
                     Spacer(modifier = Modifier.height(8.dp))
                     if (leanHistory.size < 2) {
                         Text(
-                            text = "Calibrate a fixed mount and ride > 8 km/h to record lean history.",
+                            text = dynamics.leanUnavailableReason
+                                ?: "Calibrate a fixed mount and ride > 8 km/h to record lean history.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = palette.textSecondary,
                             modifier = Modifier.padding(vertical = 24.dp)
@@ -314,13 +325,13 @@ private fun VehicleDynamicsView(
                 TelemetryCard(
                     label = "Max left lean",
                     value = dynamics.maxLeftLeanDeg?.let { String.format(Locale.US, "%.1f°", it) } ?: "—",
-                    subtitle = if (dynamics.maxLeftLeanDeg == null) "Unavailable" else null,
+                    subtitle = if (dynamics.maxLeftLeanDeg == null) (dynamics.leanUnavailableReason ?: "No left lean yet") else null,
                     modifier = Modifier.weight(1f)
                 )
                 TelemetryCard(
                     label = "Max right lean",
                     value = dynamics.maxRightLeanDeg?.let { String.format(Locale.US, "%.1f°", it) } ?: "—",
-                    subtitle = if (dynamics.maxRightLeanDeg == null) "Unavailable" else null,
+                    subtitle = if (dynamics.maxRightLeanDeg == null) (dynamics.leanUnavailableReason ?: "No right lean yet") else null,
                     modifier = Modifier.weight(1f)
                 )
             }
@@ -330,13 +341,13 @@ private fun VehicleDynamicsView(
             TelemetryCard(
                 label = "Peak braking",
                 value = dynamics.peakBrakingG?.let { String.format(Locale.US, "%.2f G", it) } ?: "—",
-                subtitle = if (dynamics.peakBrakingG == null) "Unavailable" else null,
+                subtitle = if (dynamics.peakBrakingG == null) (dynamics.gForceUnavailableReason ?: "No braking event yet") else null,
                 modifier = Modifier.weight(1f)
             )
             TelemetryCard(
                 label = "Yaw rate",
                 value = dynamics.yawRateDegPerSec?.let { String.format(Locale.US, "%.1f°/s", it) } ?: "—",
-                subtitle = if (dynamics.yawRateDegPerSec == null) "Unavailable" else null,
+                subtitle = if (dynamics.yawRateDegPerSec == null) (dynamics.horizonUnavailableReason ?: "Unavailable") else null,
                 modifier = Modifier.weight(1f)
             )
         }
@@ -560,11 +571,26 @@ private fun OrientationLabView(
                 subtitle = dynamics.headingSource.name,
                 modifier = Modifier.weight(1f)
             )
-            TelemetryCard("Yaw Rate", dynamics.yawRateDegPerSec?.let { String.format(Locale.US, "%.1f°/s", it) } ?: "—", modifier = Modifier.weight(1f))
+            TelemetryCard(
+                "Yaw Rate",
+                dynamics.yawRateDegPerSec?.let { String.format(Locale.US, "%.1f°/s", it) } ?: "—",
+                subtitle = if (dynamics.yawRateDegPerSec == null) (dynamics.horizonUnavailableReason ?: "Unavailable") else null,
+                modifier = Modifier.weight(1f)
+            )
         }
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            TelemetryCard("Roll", dynamics.rollDeg?.let { String.format(Locale.US, "%.1f°", it) } ?: "—", modifier = Modifier.weight(1f))
-            TelemetryCard("Pitch", dynamics.pitchDeg?.let { String.format(Locale.US, "%.1f°", it) } ?: "—", modifier = Modifier.weight(1f))
+            TelemetryCard(
+                "Roll",
+                dynamics.rollDeg?.let { String.format(Locale.US, "%.1f°", it) } ?: "—",
+                subtitle = if (dynamics.rollDeg == null) (dynamics.horizonUnavailableReason ?: "Unavailable") else null,
+                modifier = Modifier.weight(1f)
+            )
+            TelemetryCard(
+                "Pitch",
+                dynamics.pitchDeg?.let { String.format(Locale.US, "%.1f°", it) } ?: "—",
+                subtitle = if (dynamics.pitchDeg == null) (dynamics.horizonUnavailableReason ?: "Unavailable") else null,
+                modifier = Modifier.weight(1f)
+            )
         }
         TelemetryCard(
             label = "Heading Source",

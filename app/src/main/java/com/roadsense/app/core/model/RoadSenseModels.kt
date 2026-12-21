@@ -214,6 +214,8 @@ data class GnssState(
     val geoidModelName: String? = null,
     val speedMs: Float = 0f,
     val hasSpeed: Boolean = false,
+    val estimatedSpeedMs: Float? = null,
+    val isSpeedEstimated: Boolean = false,
     val speedAccuracyMps: Float? = null,
     val bearingDeg: Float = 0f,
     val hasBearing: Boolean = false,
@@ -224,7 +226,15 @@ data class GnssState(
     val timestampMs: Long = 0L,
     val elapsedRealtimeNanos: Long = 0L,
     val sampleAgeMs: Long = 0L
-)
+) {
+    /** Measured GNSS Doppler speed if available, else validated coordinate-based estimate. */
+    val resolvedSpeedMs: Float?
+        get() = when {
+            hasSpeed && speedMs.isFinite() && speedMs >= 0f -> speedMs
+            estimatedSpeedMs != null && estimatedSpeedMs.isFinite() && estimatedSpeedMs >= 0f -> estimatedSpeedMs
+            else -> null
+        }
+}
 
 /**
  * Independent basic GNSS telemetry pipeline usable without SensorFusionEngine (e.g. Minimal mode & Pocket Basic).
@@ -232,6 +242,7 @@ data class GnssState(
 data class BasicGnssTelemetry(
     val speedKmh: Float? = null,
     val speedAvailability: AvailabilityState = AvailabilityState.UNAVAILABLE,
+    val isSpeedEstimated: Boolean = false,
     val courseDeg: Float? = null,
     val altitudeM: Double? = null,
     val altitudeReferenceSystem: AltitudeReferenceSystem = AltitudeReferenceSystem.WGS84_ELLIPSOID,
@@ -252,9 +263,11 @@ data class VehicleDynamicsState(
     val leanConfidence: MeasurementConfidence = MeasurementConfidence.UNAVAILABLE,
     val leanAvailability: AvailabilityState = AvailabilityState.UNAVAILABLE,
     val leanSource: MeasurementSource = MeasurementSource.UNAVAILABLE,
+    val leanUnavailableReason: String? = null,
     val rollDeg: Float? = null,
     val pitchDeg: Float? = null,
     val horizonAvailability: AvailabilityState = AvailabilityState.UNAVAILABLE,
+    val horizonUnavailableReason: String? = null,
     val yawRateDegPerSec: Float? = null,
     val longitudinalG: Float? = null,
     val lateralG: Float? = null,
@@ -262,6 +275,7 @@ data class VehicleDynamicsState(
     val combinedG: Float? = null,
     val gForceAvailability: AvailabilityState = AvailabilityState.UNAVAILABLE,
     val gForceSource: MeasurementSource = MeasurementSource.UNAVAILABLE,
+    val gForceUnavailableReason: String? = null,
     val peakAccelG: Float? = null,
     val peakBrakingG: Float? = null,
     val peakLateralG: Float? = null,
@@ -280,6 +294,7 @@ data class VehicleDynamicsState(
     val gradientAvailability: AvailabilityState = AvailabilityState.INSUFFICIENT_DATA,
     val roadSurface: RoadSurfaceQuality = RoadSurfaceQuality.UNKNOWN,
     val roadSurfaceAvailability: AvailabilityState = AvailabilityState.UNAVAILABLE,
+    val roadSurfaceUnavailableReason: String? = null,
     val mountShiftedWarning: Boolean = false,
     val isInertialSpeedEstimate: Boolean = false,
     val inertialUncertaintyKmh: Float = 0f

@@ -73,6 +73,66 @@ class CentralizedSensorManager(
     fun isSensorAvailable(sensorType: Int): Boolean =
         sensorManager.getDefaultSensor(sensorType) != null
 
+    fun isSensorBlockedByPowerPolicy(sensorType: Int, requestedHz: Int = 50): Boolean {
+        val matching = synchronized(lock) { requests.values.filter { it.sensorType == sensorType } }
+        val anyLab = matching.any { it.isLabSession }
+        val reqHz = matching.maxOfOrNull { it.requestedHz } ?: requestedHz
+        return powerProfileManager.effectiveMaxSensorHz(reqHz, isLabSession = anyLab) <= 0
+    }
+
+    fun getLastEventElapsedNs(sensorType: Int): Long = synchronized(lock) {
+        activeListeners[sensorType]?.lastEventElapsedNs ?: 0L
+    }
+
+    /**
+     * Re-registers active sensor listeners that have gone silent longer than [maxSilenceNs]
+     * while the current power policy permits non-zero sampling. Rate-limited per sensor.
+     */
+    fun recoverStaleListeners(maxSilenceNs: Long = 3_000_000_000L) {
+        val nowElapsedNs = android.os.SystemClock.elapsedRealtimeNanos()
+        synchronized(lock) {
+            val activeTypes = requests.values.map { it.sensorType }.distinct()
+            for (sensorType in activeTypes) {
+                val matching = requests.values.filter { it.sensorType == sensorType }
+                val anyLab = matching.any { it.isLabSession }
+                val maxRequestedHz = matching.maxOf { it.requestedHz }
+                val effectiveHz = powerProfileManager.effectiveMaxSensorHz(maxRequestedHz, isLabSession = anyLab)
+                if (effectiveHz <= 0) continue
+
+                val existing = activeListeners[sensorType]
+                val refNs = existing?.lastEventElapsedNs?.takeIf { it > 0L } ?: existing?.registeredAtElapsedNs ?: 0L
+                val lastRecovery = existing?.lastRecoveryAttemptNs ?: 0L
+                val isStale = existing == null || (nowElapsedNs - refNs) > maxSilenceNs
+                val cooldownPassed = existing == null || (nowElapsedNs - lastRecovery) > 5_000_000_000L
+                if (isStale && cooldownPassed) {
+                    val sensor = sensorManager.getDefaultSensor(sensorType) ?: continue
+                    val minBatchUs = matching.minOf { it.maxBatchLatencyUs }
+                    val periodUs = (1_000_000 / effectiveHz).coerceAtLeast(sensor.minDelay)
+                    existing?.let { runCatching { sensorManager.unregisterListener(it) } }
+                    val listener = InternalListener(
+                        sensorType = sensorType,
+                        sensorName = sensor.name,
+                        requestedHz = effectiveHz,
+                        periodUs = periodUs,
+                        batchUs = minBatchUs,
+                        reasons = matching.map { "${it.consumerId} (${it.reason})" },
+                        registeredAtElapsedNs = nowElapsedNs,
+                        lastRecoveryAttemptNs = nowElapsedNs
+                    )
+                    val registered = runCatching {
+                        sensorManager.registerListener(listener, sensor, periodUs, minBatchUs, sensorHandler)
+                    }.getOrDefault(false)
+                    if (registered) {
+                        activeListeners[sensorType] = listener
+                    } else {
+                        activeListeners.remove(sensorType)
+                    }
+                }
+            }
+            publishStatusesLocked()
+        }
+    }
+
     fun getAllSensors(): List<Sensor> = sensorManager.getSensorList(Sensor.TYPE_ALL)
 
     fun subscribe(request: SensorSubscriptionRequest) {
@@ -146,13 +206,16 @@ class CentralizedSensorManager(
         }
 
         existing?.let { sensorManager.unregisterListener(it) }
+        val nowElapsedNs = android.os.SystemClock.elapsedRealtimeNanos()
         val listener = InternalListener(
             sensorType = sensorType,
             sensorName = sensor.name,
             requestedHz = effectiveHz,
             periodUs = periodUs,
             batchUs = minBatchUs,
-            reasons = matching.map { "${it.consumerId} (${it.reason})" }
+            reasons = matching.map { "${it.consumerId} (${it.reason})" },
+            registeredAtElapsedNs = nowElapsedNs,
+            lastRecoveryAttemptNs = nowElapsedNs
         )
         val registered = sensorManager.registerListener(listener, sensor, periodUs, minBatchUs, sensorHandler)
         if (registered) {
@@ -181,9 +244,15 @@ class CentralizedSensorManager(
         var requestedHz: Int,
         val periodUs: Int,
         val batchUs: Int,
-        var reasons: List<String>
+        var reasons: List<String>,
+        val registeredAtElapsedNs: Long,
+        var lastRecoveryAttemptNs: Long
     ) : SensorEventListener {
         private var lastTimestampNs = 0L
+        private var timestampOffsetNs = 0L
+        private var offsetInitialized = false
+        @Volatile var lastEventElapsedNs: Long = 0L
+            private set
         var measuredHz: Float = 0f
             private set
         var lastAccuracy: Int = SensorManager.SENSOR_STATUS_ACCURACY_MEDIUM
@@ -191,7 +260,15 @@ class CentralizedSensorManager(
         private var eventCount = 0
 
         override fun onSensorChanged(event: SensorEvent) {
-            val ts = event.timestamp
+            val nowElapsedNs = android.os.SystemClock.elapsedRealtimeNanos()
+            lastEventElapsedNs = nowElapsedNs
+            // Some OEMs report sensor timestamps on a different clock base (e.g. uptimeNanos instead of elapsedRealtimeNanos).
+            if (!offsetInitialized) {
+                val delta = nowElapsedNs - event.timestamp
+                timestampOffsetNs = if (kotlin.math.abs(delta) > 5_000_000_000L) delta else 0L
+                offsetInitialized = true
+            }
+            val ts = event.timestamp + timestampOffsetNs
             if (lastTimestampNs > 0L && ts > lastTimestampNs) {
                 val dt = (ts - lastTimestampNs) / 1_000_000_000f
                 if (dt > 0f) {
@@ -206,20 +283,23 @@ class CentralizedSensorManager(
             }
 
             val v = event.values
+            val x = v.getOrElse(0) { 0f }
+            val y = v.getOrElse(1) { 0f }
+            val z = v.getOrElse(2) { 0f }
             if (!_samples.tryEmit(
                 SensorSample(
                     sensorType = sensorType,
                     timestampNs = ts,
                     accuracy = event.accuracy,
-                    x = v.getOrElse(0) { 0f },
-                    y = v.getOrElse(1) { 0f },
-                    z = v.getOrElse(2) { 0f },
+                    x = x,
+                    y = y,
+                    z = z,
                     w = v.getOrElse(3) {
                         // Some rotation sensors supply only the vector part of the unit quaternion.
                         when (sensorType) {
                             Sensor.TYPE_ROTATION_VECTOR, Sensor.TYPE_GEOMAGNETIC_ROTATION_VECTOR,
                             Sensor.TYPE_GAME_ROTATION_VECTOR ->
-                                kotlin.math.sqrt((1f - v[0]*v[0] - v[1]*v[1] - v[2]*v[2]).coerceAtLeast(0f))
+                                kotlin.math.sqrt((1f - x * x - y * y - z * z).coerceAtLeast(0f))
                             else -> 0f
                         }
                     }

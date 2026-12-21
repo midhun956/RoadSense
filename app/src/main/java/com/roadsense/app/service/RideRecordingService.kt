@@ -54,11 +54,6 @@ import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
-import kotlin.math.PI
-import kotlin.math.atan2
-import kotlin.math.cos
-import kotlin.math.sin
-import kotlin.math.sqrt
 
 class RideRecordingService : Service() {
 
@@ -102,6 +97,7 @@ class RideRecordingService : Service() {
 
     private val gnssDynamicsEstimator = GnssDynamicsEstimator()
     private val elevationEstimator = ElevationAndGradientEstimator()
+    private val statsAccumulator = RideStatsAccumulator()
 
     private var recordingJob: Job? = null
     private var eventJob: Job? = null
@@ -113,9 +109,6 @@ class RideRecordingService : Service() {
     private var lastTickElapsedMs: Long = 0L
     private var lastCheckpointElapsedMs: Long = 0L
     private var segmentIndex: Int = 0
-    private var lastLat = Double.NaN
-    private var lastLon = Double.NaN
-    private var lastAccuracyM = 0f
     private var minAltM: Float? = null
     private var maxAltM: Float? = null
     private var lastAltRefSystem: AltitudeReferenceSystem = AltitudeReferenceSystem.WGS84_ELLIPSOID
@@ -225,6 +218,7 @@ class RideRecordingService : Service() {
                 lastTickElapsedMs = nowMonoMs
                 lastCheckpointElapsedMs = nowMonoMs
                 segmentIndex = 0
+                statsAccumulator.reset()
                 resetLocationBaselines()
                 minAltM = null
                 maxAltM = null
@@ -324,6 +318,12 @@ class RideRecordingService : Service() {
                 activeMountType = runCatching { MountType.valueOf(ride.mountType) }.getOrDefault(MountType.POCKET)
                 val existingPoints = container.database.trackPointDao().getPointsForRide(ride.id)
                 segmentIndex = (existingPoints.maxOfOrNull { it.segmentIndex } ?: 0) + 1
+                statsAccumulator.reset(
+                    distanceMeters = ride.distanceMeters,
+                    movingDurationMs = ride.movingDurationMs,
+                    stoppedDurationMs = ride.stoppedDurationMs,
+                    maxSpeedKmh = ride.maxSpeedKmh
+                )
                 resetLocationBaselines()
 
                 val nowMonoMs = SystemClock.elapsedRealtime()
@@ -539,6 +539,7 @@ class RideRecordingService : Service() {
         val policy = activeCalibration ?: return
         val container = (application as RoadSenseApp).container
         motionOwned = true
+        container.sensorFusionEngine.updateCalibration(policy)
         container.sensorFusionEngine.setRideTracker(mountedPeaks, activeCalibration, recordingSinceNs)
         container.sensorFusionEngine.start(CONSUMER_ID)
         container.roadIntelligenceEngine.start(policy, recordingSinceNs, container.sensorFusionEngine::isRideMountStable)
@@ -570,9 +571,7 @@ class RideRecordingService : Service() {
     }
 
     private fun resetLocationBaselines() {
-        lastLat = Double.NaN
-        lastLon = Double.NaN
-        lastAccuracyM = 0f
+        statsAccumulator.resetBaseline()
         gnssDynamicsEstimator.reset()
         elevationEstimator.resetBaseline()
     }
@@ -596,30 +595,21 @@ class RideRecordingService : Service() {
                     when (cur.state) {
                         RecordingState.RECORDING -> {
                             val basicGnss = container.gnssEngine.basicTelemetry.value
-                            val speedKmh = basicGnss.speedKmh ?: 0f
-                            val isMoving = basicGnss.speedAvailability.isUsable && speedKmh >= 2.0f
-                            val newMoving = cur.movingDurationMs + if (isMoving) dt else 0L
-                            val newStopped = cur.stoppedDurationMs + if (!isMoving) dt else 0L
-                            val newTotal = cur.totalDurationMs + dt
-                            val avg = if (newMoving > 0L) {
-                                ((cur.distanceMeters / (newMoving / 1000.0)) * 3.6).toFloat()
-                            } else 0f
-
+                            val displaySpeedKmh = basicGnss.speedKmh ?: 0f
+                            // Moving/stopped durations, distance, and avg speed are strictly driven by
+                            // monotonic GPS timestamps in recordingJob (never by asynchronous timer polling).
+                            val newTotal = maxOf(cur.totalDurationMs + dt, cur.movingDurationMs + cur.stoppedDurationMs)
                             val hasRoadIntel = cur.roadIntelAvailability == AvailabilityState.AVAILABLE
                             val road = if (hasRoadIntel) container.roadIntelligenceEngine.summary.value else null
 
                             _stats.value = cur.copy(
                                 totalDurationMs = newTotal,
-                                movingDurationMs = newMoving,
-                                stoppedDurationMs = newStopped,
-                                avgSpeedKmh = avg,
-                                maxSpeedKmh = maxOf(cur.maxSpeedKmh, speedKmh),
                                 potholeCount = road?.potholeCount,
                                 bumpCount = road?.bumpCount,
                                 comfortScore = road?.comfortScore
                             )
                             if (_isScreenOn.value) {
-                                notifText = String.format(Locale.US, "%.2f km • %.0f km/h", cur.distanceMeters / 1000.0, speedKmh)
+                                notifText = String.format(Locale.US, "%.2f km • %.0f km/h", cur.distanceMeters / 1000.0, displaySpeedKmh)
                             }
                             if ((nowMono - lastCheckpointElapsedMs) >= CHECKPOINT_INTERVAL_MS) {
                                 lastCheckpointElapsedMs = nowMono
@@ -665,32 +655,26 @@ class RideRecordingService : Service() {
                 } else null
                 val road = if (hasRoadIntel) container.roadIntelligenceEngine.summary.value else null
 
-                var segDist = 0.0
                 var elevEstimate: com.roadsense.app.core.altitude.ElevationEstimate? = null
                 statsMutex.withLock {
                     val cur = _stats.value
-                    var newDist = cur.distanceMeters
                     var gain = cur.elevationGainM
                     var loss = cur.elevationLossM
 
-                    if (!lastLat.isNaN() && sample.horizontalAccuracyM < 35f) {
-                        val d = haversineMeters(lastLat, lastLon, sample.latitude, sample.longitude)
-                        val moving = sample.hasSpeed && sample.speedMs >= maxOf(0.8f, sample.speedAccuracyMps ?: 0f)
-                        val noiseFloor = if (moving) 1.0 else maxOf(5.0, (lastAccuracyM + sample.horizontalAccuracyM).toDouble())
-                        if (d in noiseFloor..250.0) {
-                            segDist = d
-                            newDist += d
-                            if (hasRoadIntel && road != null) {
-                                if (road.currentSurface == RoadSurfaceQuality.ROUGH) roughDistM += d
-                                if (road.currentSurface == RoadSurfaceQuality.SMOOTH) smoothDistM += d
-                            }
-                        }
-                    }
-
-                    if (sample.horizontalAccuracyM < 35f) {
-                        lastLat = sample.latitude
-                        lastLon = sample.longitude
-                        lastAccuracyM = sample.horizontalAccuracyM
+                    val update = statsAccumulator.onSample(
+                        latitude = sample.latitude,
+                        longitude = sample.longitude,
+                        horizontalAccuracyM = sample.horizontalAccuracyM,
+                        elapsedRealtimeNanos = sample.elapsedRealtimeNanos,
+                        hasMeasuredSpeed = sample.hasSpeed,
+                        measuredSpeedMs = sample.speedMs,
+                        speedAccuracyMps = sample.speedAccuracyMps,
+                        estimatedSpeedMs = sample.estimatedSpeedMs
+                    )
+                    val segDist = update.segmentDistanceM
+                    if (segDist > 0.0 && hasRoadIntel && road != null) {
+                        if (road.currentSurface == RoadSurfaceQuality.ROUGH) roughDistM += segDist
+                        if (road.currentSurface == RoadSurfaceQuality.SMOOTH) smoothDistM += segDist
                     }
 
                     if (sample.altitudeM != null && (sample.verticalAccuracyM == null || sample.verticalAccuracyM < 35f)) {
@@ -707,7 +691,7 @@ class RideRecordingService : Service() {
                         altitudeM = sample.altitudeM,
                         verticalAccuracyM = sample.verticalAccuracyM,
                         horizontalAccuracyM = sample.horizontalAccuracyM,
-                        speedMs = sample.speedMs,
+                        speedMs = update.effectiveSpeedMs ?: 0f,
                         segmentDistM = segDist,
                         tsNs = sample.elapsedRealtimeNanos,
                         altitudeReference = sample.altitudeReferenceSystem
@@ -721,9 +705,15 @@ class RideRecordingService : Service() {
                         loss = est.elevationLossM
                     }
 
+                    val snap = update.snapshot
+                    val syncedDurationMs = snap.movingDurationMs + snap.stoppedDurationMs
                     _stats.value = cur.copy(
-                        distanceMeters = newDist,
-                        maxSpeedKmh = if (sample.hasSpeed) maxOf(cur.maxSpeedKmh, sample.speedMs * 3.6f) else cur.maxSpeedKmh,
+                        distanceMeters = snap.distanceMeters,
+                        movingDurationMs = snap.movingDurationMs,
+                        stoppedDurationMs = snap.stoppedDurationMs,
+                        totalDurationMs = maxOf(cur.totalDurationMs, syncedDurationMs),
+                        avgSpeedKmh = snap.avgSpeedKmh,
+                        maxSpeedKmh = snap.maxSpeedKmh,
                         elevationGainM = gain,
                         elevationLossM = loss
                     )
@@ -754,7 +744,7 @@ class RideRecordingService : Service() {
                             altitudeSource = sample.altitudeSource.name,
                             altitudeReferenceSystem = sample.altitudeReferenceSystem.name,
                             roadGradientPct = elevEstimate?.roadGradientPct,
-                            speedMs = sample.speedMs,
+                            speedMs = if (sample.hasSpeed) sample.speedMs else (sample.estimatedSpeedMs ?: 0f),
                             speedAccuracyMps = sample.speedAccuracyMps,
                             speedMeasured = sample.hasSpeed,
                             bearingDeg = sample.bearingDeg,
@@ -817,7 +807,8 @@ class RideRecordingService : Service() {
         if (!existing.isActive || existing.endTimeMs > 0L) return@withLock
         val peaks = container.sensorFusionEngine.ridePeaks() ?: mountedPeaks.peaks()
         val road = container.roadIntelligenceEngine.summary.value
-        val hasMounted = s.dynamicsAvailability == AvailabilityState.AVAILABLE
+        val hasMounted = activeConfig == RecordingConfig.FIXED_MOUNT && s.dynamicsAvailability == AvailabilityState.AVAILABLE
+        val hasRoadIntel = activeConfig == RecordingConfig.FIXED_MOUNT && s.roadIntelAvailability == AvailabilityState.AVAILABLE
         val checkpointRide = existing.copy(
             lastCheckpointMs = maxOf(System.currentTimeMillis(), existing.lastCheckpointMs + 1),
             movingDurationMs = s.movingDurationMs,
@@ -841,19 +832,19 @@ class RideRecordingService : Service() {
                 activeConfig == RecordingConfig.POCKET_ENHANCED -> MeasurementSource.GNSS_ESTIMATE.name
                 else -> MeasurementSource.UNAVAILABLE.name
             },
-            maxLeftLeanDeg = peaks.leftLean,
-            maxRightLeanDeg = peaks.rightLean,
-            instantaneousPeakAccelG = peaks.instantaneousAcceleration,
-            instantaneousPeakBrakingG = peaks.instantaneousBraking,
-            comfortScore = road.comfortScore.takeIf { hasMounted },
-            comfortSum = road.comfortSum.takeIf { hasMounted },
+            maxLeftLeanDeg = if (hasMounted) peaks.leftLean else null,
+            maxRightLeanDeg = if (hasMounted) peaks.rightLean else null,
+            instantaneousPeakAccelG = if (hasMounted) peaks.instantaneousAcceleration else null,
+            instantaneousPeakBrakingG = if (hasMounted) peaks.instantaneousBraking else null,
+            comfortScore = road.comfortScore.takeIf { hasRoadIntel },
+            comfortSum = road.comfortSum.takeIf { hasRoadIntel },
             validMountedPoints = validMountedPoints.takeIf { activeConfig == RecordingConfig.FIXED_MOUNT },
             unavailableMountedPoints = unavailableMountedPoints.takeIf { activeConfig == RecordingConfig.FIXED_MOUNT },
-            comfortWindowCount = road.validWindowCount.takeIf { hasMounted },
-            potholeCount = road.potholeCount.takeIf { hasMounted },
-            bumpCount = road.bumpCount.takeIf { hasMounted },
-            roughDistanceM = roughDistM.takeIf { hasMounted },
-            smoothDistanceM = smoothDistM.takeIf { hasMounted },
+            comfortWindowCount = road.validWindowCount.takeIf { hasRoadIntel },
+            potholeCount = road.potholeCount.takeIf { hasRoadIntel },
+            bumpCount = road.bumpCount.takeIf { hasRoadIntel },
+            roughDistanceM = roughDistM.takeIf { hasRoadIntel },
+            smoothDistanceM = smoothDistM.takeIf { hasRoadIntel },
             recoveryState = if (s.state == RecordingState.PAUSED) "PAUSED" else "RECORDING"
         )
         withContext(NonCancellable) {
@@ -898,15 +889,5 @@ class RideRecordingService : Service() {
     private fun updateNotification(text: String) {
         val nm = getSystemService(NotificationManager::class.java)
         nm.notify(NOTIFICATION_ID, buildNotification(text))
-    }
-
-    private fun haversineMeters(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double {
-        val r = 6_371_000.0
-        val dLat = (lat2 - lat1) * PI / 180.0
-        val dLon = (lon2 - lon1) * PI / 180.0
-        val a = sin(dLat / 2) * sin(dLat / 2) +
-            cos(lat1 * PI / 180.0) * cos(lat2 * PI / 180.0) *
-            sin(dLon / 2) * sin(dLon / 2)
-        return 2.0 * r * atan2(sqrt(a), sqrt(1.0 - a))
     }
 }

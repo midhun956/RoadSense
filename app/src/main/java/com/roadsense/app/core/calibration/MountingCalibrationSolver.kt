@@ -117,7 +117,7 @@ object MountingCalibrationSolver {
             calibration.baselineGravityY,
             calibration.baselineGravityZ
         )
-        return angleBetweenVectorsDeg(baseline, currentStationaryGravity) > 12f
+        return angleBetweenVectorsDeg(baseline, currentStationaryGravity) > 22f
     }
 
     private fun trimmedMeanVec3(samples: List<Vec3>, trimFraction: Float): Vec3 {
