@@ -71,14 +71,14 @@ class LongitudinalFusionFilter {
         val np01 = p01 - dt * p11
         val np11 = p11
 
-        // Adaptive process noise: lower IMU trust -> higher velocity & bias process noise
+        // Adaptive process noise: keep bias adaptation gentle so lagged GNSS never absorbs real braking.
         val trust = imuTrustScale.coerceIn(0.1f, 1.0f)
         val qVel = (0.35f / trust) * dt
-        val qBias = (0.04f / trust) * dt
+        val qBias = (0.008f / trust) * dt
 
         p00 = np00 + qVel
         p01 = np01
-        p11 = (np11 + qBias).coerceAtMost(2.5f)
+        p11 = (np11 + qBias).coerceAtMost(0.6f)
     }
 
     /**
@@ -92,7 +92,7 @@ class LongitudinalFusionFilter {
             biasMps2 = 0f
             p00 = 1.0f
             p01 = 0f
-            p11 = 0.35f
+            p11 = 0.25f
             isInitialized = true
             timeSinceGnssSec = 0f
             return true
@@ -110,10 +110,12 @@ class LongitudinalFusionFilter {
         }
 
         val k0 = p00 / s
-        val k1 = p01 / s
+        // Attenuate bias gain during strong braking/accel where GNSS speed latency lags true velocity.
+        val biasDamping = if (abs(lastFusedAccelMps2) > 1.8f) 0.15f else 1.0f
+        val k1 = (p01 / s) * biasDamping
 
         velocityMs = (velocityMs + k0 * y).coerceIn(0f, 90f)
-        biasMps2 = (biasMps2 + k1 * y).coerceIn(-3.5f, 3.5f)
+        biasMps2 = (biasMps2 + k1 * y).coerceIn(-2.0f, 2.0f)
 
         val newP00 = (1f - k0) * p00
         val newP01 = (1f - k0) * p01

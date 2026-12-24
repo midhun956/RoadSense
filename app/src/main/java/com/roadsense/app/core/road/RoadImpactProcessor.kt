@@ -19,8 +19,9 @@ import kotlin.math.sqrt
 /**
  * Pure-Kotlin road impact & surface quality signal processor.
  *
- * - 0.8–14.0 Hz band-pass vertical acceleration preserves broad speed breakers while rejecting engine buzz.
+ * - 1.0–11.5 Hz band-pass vertical acceleration preserves bumps/breakers while rejecting aliased engine buzz.
  * - Avoids double-subtracting broadband 3D idle vibration RMS; adapts to actual in-band noise floor.
+ * - Clamps isolated transient jerks in surface RMS and requires sustained roughness before marking ROUGH.
  * - Tracks real pulse width above half-trigger threshold to distinguish bumps from speed breakers.
  * - Uses speed- and vehicle-type-scaled thresholds and wheelbase-aware cooldowns.
  * - Strictly distinguishes missing speed from actual zero speed so 0 km/h handling never triggers events.
@@ -32,11 +33,13 @@ internal class RoadImpactProcessor {
         const val RMS_WINDOW_NS = 1_000_000_000L
         const val MIN_WINDOWS_FOR_COMFORT = 10
         const val IMPACT_CAPTURE_NS = 280_000_000L
-        const val MIN_EVENT_COOLDOWN_NS = 550_000_000L
-        const val MAX_EVENT_COOLDOWN_NS = 850_000_000L
+        const val MIN_EVENT_COOLDOWN_NS = 750_000_000L
+        const val MAX_EVENT_COOLDOWN_NS = 1_100_000_000L
         const val MIN_EVENT_SPEED_MS = 1.5f // 5.4 km/h
         const val MAX_STALE_GRACE_MS = 5_000L
         const val MAX_FALLBACK_SPEED_ACC_M = 25f
+        private const val SURFACE_CLAMP_G = 0.75f
+        private const val SEVERE_ROUGH_MULT = 1.35f
     }
 
     data class ProcessOutput(
@@ -50,8 +53,8 @@ internal class RoadImpactProcessor {
     private var recordingCalibration: MountingCalibration? = null
     private var recordingSinceNs = 0L
 
-    private val highPassVert = HighPassFilter(cutoffHz = 0.8f)
-    private val lowPassVert = LowPassFilter(cutoffHz = 14.0f)
+    private val highPassVert = HighPassFilter(cutoffHz = 1.0f)
+    private val lowPassVert = LowPassFilter(cutoffHz = 11.5f)
     private val highPassLong = HighPassFilter(cutoffHz = 0.8f)
     private val lowPassLong = LowPassFilter(cutoffHz = 3.0f)
 
@@ -60,7 +63,9 @@ internal class RoadImpactProcessor {
     private var lastTsNs = 0L
     private var windowStartNs = 0L
     private var windowSumSq = 0.0
+    private var surfaceWindowSumSq = 0.0
     private var windowSampleCount = 0
+    private var consecutiveRoughWindows = 0
 
     private var inBandNoiseRmsG = 0.04f
     private var lastValidMovingSpeedMs = 0f
@@ -74,7 +79,7 @@ internal class RoadImpactProcessor {
     private var impactNegPeak = 0f
     private var impactPosPulseSec = 0f
     private var impactNegPulseSec = 0f
-    private var impactTriggerThreshG = 0.34f
+    private var impactTriggerThreshG = 0.43f
     private var impactSpeedScale = 1.0f
     private var impactSpeedMs = 0f
     private var impactIsSpeedEstimated = false
@@ -103,7 +108,9 @@ internal class RoadImpactProcessor {
         resetFilters()
         windowStartNs = 0L
         windowSumSq = 0.0
+        surfaceWindowSumSq = 0.0
         windowSampleCount = 0
+        consecutiveRoughWindows = 0
         lastValidMovingSpeedMs = 0f
         lastValidMovingSpeedNs = 0L
         runningPosPulseSec = 0f
@@ -115,7 +122,9 @@ internal class RoadImpactProcessor {
         resetFilters()
         windowStartNs = 0L
         windowSumSq = 0.0
+        surfaceWindowSumSq = 0.0
         windowSampleCount = 0
+        consecutiveRoughWindows = 0
         totalWindows = 0
         comfortSum = 0.0
         inBandNoiseRmsG = 0.04f
@@ -171,7 +180,9 @@ internal class RoadImpactProcessor {
             runningNegPulseSec = 0f
             windowStartNs = 0L
             windowSumSq = 0.0
+            surfaceWindowSumSq = 0.0
             windowSampleCount = 0
+            consecutiveRoughWindows = 0
             lastTsNs = sample.timestampNs
             return ProcessOutput(summary = summary)
         }
@@ -197,15 +208,15 @@ internal class RoadImpactProcessor {
         impactWaveform.push(vertG)
 
         val idleLeakG = (calibration.idleVibrationRms / GRAVITY * 0.25f).coerceIn(0f, 0.05f)
-        val dynLongMarginG = (abs(dynLongG) * 0.10f).coerceIn(0f, 0.06f)
+        val dynLongMarginG = (abs(dynLongG) * 0.12f).coerceIn(0f, 0.07f)
         val effectiveBaselineG = idleLeakG + dynLongMarginG
         val excessVertG = (abs(vertG) - effectiveBaselineG).coerceAtLeast(0f)
 
         val isTwoWheeler = calibration.vehicleType == VehicleType.TWO_WHEELER
         val scale = speedScale(movingSpeedMs)
-        val baseBumpThreshG = (if (isTwoWheeler) 0.34f else 0.26f) * scale
-        val noiseCapG = if (isTwoWheeler) 0.58f else 0.45f
-        val noiseAdaptiveG = (inBandNoiseRmsG * 1.85f).coerceAtMost(noiseCapG)
+        val baseBumpThreshG = (if (isTwoWheeler) 0.43f else 0.34f) * scale
+        val noiseCapG = if (isTwoWheeler) 0.68f else 0.52f
+        val noiseAdaptiveG = (inBandNoiseRmsG * 2.1f).coerceAtMost(noiseCapG)
         val triggerThreshG = maxOf(baseBumpThreshG, noiseAdaptiveG)
 
         // Track continuous pulse duration including the pre-trigger leading edge.
@@ -289,26 +300,49 @@ internal class RoadImpactProcessor {
 
         if (windowStartNs == 0L) windowStartNs = sample.timestampNs
         windowSumSq += (vertG * vertG).toDouble()
+        val clampedVertG = vertG.coerceIn(-SURFACE_CLAMP_G, SURFACE_CLAMP_G)
+        surfaceWindowSumSq += (clampedVertG * clampedVertG).toDouble()
         windowSampleCount++
 
         if ((sample.timestampNs - windowStartNs) >= RMS_WINDOW_NS && windowSampleCount >= 10) {
             val rawRmsG = sqrt(windowSumSq / windowSampleCount).toFloat()
             val rmsG = (rawRmsG - idleLeakG).coerceAtLeast(0f)
+            val rawSurfaceRmsG = sqrt(surfaceWindowSumSq / windowSampleCount).toFloat()
+            val surfaceRmsG = (rawSurfaceRmsG - idleLeakG).coerceAtLeast(0f)
             inBandNoiseRmsG = if (capturingImpact) inBandNoiseRmsG else (inBandNoiseRmsG * 0.75f + rmsG.coerceAtMost(0.35f) * 0.25f)
 
             windowStartNs = sample.timestampNs
             windowSumSq = 0.0
+            surfaceWindowSumSq = 0.0
             windowSampleCount = 0
 
-            val smoothLimit = if (isTwoWheeler) 0.09f else 0.07f
-            val moderateLimit = if (isTwoWheeler) 0.20f else 0.15f
+            // Gentle speed allowance so high-RPM chassis/engine vibration at 50-60 km/h
+            // doesn't paint smooth tarmac yellow.
+            val surfaceScale = 1.0f + ((movingSpeedMs - 6.9f) / 13.1f).coerceIn(0f, 1f) * 0.20f
+            val smoothLimit = (if (isTwoWheeler) 0.12f else 0.09f) * surfaceScale
+            val moderateLimit = (if (isTwoWheeler) 0.20f else 0.155f) * surfaceScale
 
             val surface = when {
-                rmsG < smoothLimit -> RoadSurfaceQuality.SMOOTH
-                rmsG < moderateLimit -> RoadSurfaceQuality.MODERATE
-                else -> RoadSurfaceQuality.ROUGH
+                surfaceRmsG < smoothLimit -> {
+                    consecutiveRoughWindows = 0
+                    RoadSurfaceQuality.SMOOTH
+                }
+                surfaceRmsG < moderateLimit -> {
+                    consecutiveRoughWindows = 0
+                    RoadSurfaceQuality.MODERATE
+                }
+                else -> {
+                    consecutiveRoughWindows++
+                    // Require sustained roughness (2 consecutive windows) or a severe window
+                    // so a single small jerk doesn't paint the segment red.
+                    if (consecutiveRoughWindows >= 2 || surfaceRmsG >= moderateLimit * SEVERE_ROUGH_MULT) {
+                        RoadSurfaceQuality.ROUGH
+                    } else {
+                        RoadSurfaceQuality.MODERATE
+                    }
+                }
             }
-            val windowComfort = (100.0 - rmsG * 155.0).coerceIn(15.0, 100.0)
+            val windowComfort = (100.0 - surfaceRmsG * 145.0).coerceIn(15.0, 100.0)
             totalWindows++
             comfortSum += windowComfort
 
@@ -337,9 +371,9 @@ internal class RoadImpactProcessor {
         isTwoWheeler: Boolean,
         speedScaleFactor: Float = 1.0f
     ): RoadEventType {
-        val potholeThreshG = (if (isTwoWheeler) 0.56f else 0.44f) * speedScaleFactor
-        val breakerThreshG = (if (isTwoWheeler) 0.42f else 0.34f) * speedScaleFactor
-        val bumpThreshG = (if (isTwoWheeler) 0.25f else 0.20f) * speedScaleFactor
+        val potholeThreshG = (if (isTwoWheeler) 0.62f else 0.49f) * speedScaleFactor
+        val breakerThreshG = (if (isTwoWheeler) 0.45f else 0.36f) * speedScaleFactor
+        val bumpThreshG = (if (isTwoWheeler) 0.32f else 0.25f) * speedScaleFactor
         return when {
             negPeakG >= potholeThreshG && negPeakG >= posPeakG * 1.05f -> RoadEventType.POTHOLE
             posPeakG >= breakerThreshG && durationMs >= 90 -> RoadEventType.SPEED_BREAKER
@@ -357,10 +391,10 @@ internal class RoadImpactProcessor {
     }
 
     private fun speedScale(speedMs: Float): Float = when {
-        speedMs < 5.0f -> 0.80f
-        speedMs <= 12.0f -> 0.80f + ((speedMs - 5.0f) / 7.0f) * 0.20f
-        speedMs <= 22.0f -> 1.00f + ((speedMs - 12.0f) / 10.0f) * 0.15f
-        else -> 1.15f
+        speedMs < 5.0f -> 0.88f
+        speedMs <= 12.0f -> 0.88f + ((speedMs - 5.0f) / 7.0f) * 0.16f
+        speedMs <= 22.0f -> 1.04f + ((speedMs - 12.0f) / 10.0f) * 0.21f
+        else -> 1.25f
     }
 
     private fun resolveMovingSpeed(gnss: GnssState, sampleTsNs: Long): Pair<Float, Boolean>? {
@@ -394,6 +428,6 @@ internal class RoadImpactProcessor {
         val wheelPassNs = ((wheelbaseM / speedMs.coerceAtLeast(MIN_EVENT_SPEED_MS)) * 1_000_000_000f)
             .toLong()
             .coerceIn(220_000_000L, 650_000_000L)
-        return maxOf(MIN_EVENT_COOLDOWN_NS, wheelPassNs + 150_000_000L).coerceAtMost(MAX_EVENT_COOLDOWN_NS)
+        return maxOf(MIN_EVENT_COOLDOWN_NS, wheelPassNs + 250_000_000L).coerceAtMost(MAX_EVENT_COOLDOWN_NS)
     }
 }

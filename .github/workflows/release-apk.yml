@@ -79,40 +79,47 @@ jobs:
           printf '%s' "$KEYSTORE_BASE64" | tr -d '\r\n ' | base64 --decode > "$KEYSTORE_PATH"
           echo "ANDROID_KEYSTORE_PATH=$KEYSTORE_PATH" >> "$GITHUB_ENV"
 
-      - name: Run unit tests and build release APK
+      - name: Run unit tests and build release APKs (universal, arm64-v8a, armeabi-v7a)
         env:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: bash ./gradlew testDebugUnitTest assembleRelease --no-daemon
+        run: bash ./gradlew testDebugUnitTest assembleRelease -ProadsenseAbiSplits=true --no-daemon
 
-      - name: Rename APK for release
+      - name: Rename APKs for release
         env:
           RELEASE_TAG: ${{ steps.meta.outputs.tag }}
         run: |
-          APK_SRC="app/build/outputs/apk/release/app-release.apk"
-          if [ ! -f "$APK_SRC" ]; then
-            echo "Error: Expected signed release APK at $APK_SRC"
-            exit 1
-          fi
-          APK_NAME="RoadSense.${RELEASE_TAG}.apk"
-          cp "$APK_SRC" "$APK_NAME"
-          echo "apk_name=$APK_NAME" >> "$GITHUB_OUTPUT"
-          sha256sum "$APK_NAME"
+          OUT_DIR="app/build/outputs/apk/release"
+          for abi in universal arm64-v8a armeabi-v7a; do
+            SRC="${OUT_DIR}/app-${abi}-release.apk"
+            DEST="RoadSense.${RELEASE_TAG}-${abi}.apk"
+            if [ ! -f "$SRC" ]; then
+              echo "Error: Expected signed release APK at $SRC"
+              ls -la "$OUT_DIR" || true
+              exit 1
+            fi
+            cp "$SRC" "$DEST"
+            sha256sum "$DEST"
+          done
 
-      - name: Upload APK to GitHub Release
+      - name: Upload APKs to GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ steps.meta.outputs.tag }}
         run: |
-          APK_NAME="RoadSense.${RELEASE_TAG}.apk"
+          ASSETS=(
+            "RoadSense.${RELEASE_TAG}-universal.apk"
+            "RoadSense.${RELEASE_TAG}-arm64-v8a.apk"
+            "RoadSense.${RELEASE_TAG}-armeabi-v7a.apk"
+          )
           NOTES_FILE="RELEASE_NOTES_${RELEASE_TAG}.md"
           if gh release view "$RELEASE_TAG" > /dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" "$APK_NAME" --clobber
+            gh release upload "$RELEASE_TAG" "${ASSETS[@]}" --clobber
           elif [ -f "$NOTES_FILE" ]; then
-            gh release create "$RELEASE_TAG" "$APK_NAME" --title "RoadSense ${RELEASE_TAG}" --notes-file "$NOTES_FILE"
+            gh release create "$RELEASE_TAG" "${ASSETS[@]}" --title "RoadSense ${RELEASE_TAG}" --notes-file "$NOTES_FILE"
           else
-            gh release create "$RELEASE_TAG" "$APK_NAME" --title "RoadSense ${RELEASE_TAG}" --generate-notes
+            gh release create "$RELEASE_TAG" "${ASSETS[@]}" --title "RoadSense ${RELEASE_TAG}" --generate-notes
           fi
 
       - name: Clean up decoded keystore

@@ -206,10 +206,10 @@ class RoadSenseRegressionFixesTest {
         }
         assertTrue("Missing speed without movement estimate must produce 0 events", events.isEmpty())
 
-        // 3. Scooter moving at 40 km/h with pure high-freq engine buzz (22 Hz, 0.20 G) -> ZERO events
-        val movingGnss = stationaryGnss.copy(speedMs = 11.1f, hasSpeed = true)
+        // 3. Scooter moving at 50 km/h with high-freq/aliased engine buzz (14 Hz, 0.25 G) -> ZERO events & stays SMOOTH
+        val movingGnss = stationaryGnss.copy(speedMs = 13.9f, hasSpeed = true)
         repeat(150) { i ->
-            val buzz = (0.20f * gravity) * sin(2.0 * PI * 22.0 * (i * 0.02)).toFloat()
+            val buzz = (0.25f * gravity) * sin(2.0 * PI * 14.0 * (i * 0.02)).toFloat()
             proc.processSample(
                 SensorSample(Sensor.TYPE_ACCELEROMETER, ts, 3, 0f, 0f, gravity + buzz),
                 movingGnss, isMountStable = true, nowWallMs = ts / 1_000_000L
@@ -217,13 +217,20 @@ class RoadSenseRegressionFixesTest {
             ts += 20_000_000L
         }
         assertTrue("Continuous scooter engine buzz must produce 0 false events", events.isEmpty())
+        assertEquals("Aliased engine buzz at 50 km/h must stay SMOOTH (green)", RoadSurfaceQuality.SMOOTH, proc.summary.currentSurface)
+
+        // 4. Minor 0.42 G ripple/jerk at 50 km/h -> ZERO false bumps
+        val rippleEvents = feedWave(RoadImpactProcessor().apply { start(cal, 0L) }, movingGnss) { i ->
+            if (i in 25..30) (0.42f * gravity) * sin(PI * (i - 25) / 5.0).toFloat() else 0f
+        }
+        assertTrue("Minor 0.42 G ripple at 50 km/h should be rejected", rippleEvents.isEmpty())
     }
 
     @Test
-    fun roadImpactProcessor_detectsSmallBumpPotholeSpeedBreakerAndEstimatedSpeed() {
+    fun roadImpactProcessor_detectsBumpPotholeSpeedBreakerAndRejectsSingleJerkRed() {
         val cal = calibratedScooter(idleRms = 1.1f)
 
-        // Small bump on scooter at 20 km/h (5.5 m/s) with ~0.42 G peak (~5 Hz half-sine)
+        // Moderate bump on scooter at 20 km/h (5.5 m/s) with ~0.65 G peak (120 ms)
         val bumpProc = RoadImpactProcessor().apply { start(cal, 0L) }
         val slowGnss = GnssState(
             fixStatus = GnssFixStatus.FIX_3D, freshness = GnssFreshness.FRESH,
@@ -231,16 +238,16 @@ class RoadSenseRegressionFixesTest {
             speedMs = 5.5f, hasSpeed = true, accuracyM = 3.8f
         )
         val bumpEvents = feedWave(bumpProc, slowGnss) { i ->
-            if (i in 25..30) (0.45f * gravity) * sin(PI * (i - 25) / 5.0).toFloat() else 0f
+            if (i in 25..31) (0.65f * gravity) * sin(PI * (i - 25) / 6.0).toFloat() else 0f
         }
-        assertEquals("Small bump on scooter must be detected", 1, bumpEvents.size)
+        assertEquals("Moderate bump on scooter must be detected", 1, bumpEvents.size)
         assertEquals(RoadEventType.BUMP, bumpEvents.first().eventType)
 
         // Pothole at 45 km/h (12.5 m/s) using coordinate-ESTIMATED speed (missing Doppler speed!)
         val potholeProc = RoadImpactProcessor().apply { start(cal, 0L) }
         val estGnss = slowGnss.copy(speedMs = 0f, hasSpeed = false, estimatedSpeedMs = 12.5f, isSpeedEstimated = true)
         val potholeEvents = feedWave(potholeProc, estGnss) { i ->
-            if (i in 25..31) -(0.95f * gravity) * sin(PI * (i - 25) / 6.0).toFloat() else 0f
+            if (i in 25..31) -(1.05f * gravity) * sin(PI * (i - 25) / 6.0).toFloat() else 0f
         }
         assertEquals("Pothole with estimated moving speed must be detected", 1, potholeEvents.size)
         assertEquals(RoadEventType.POTHOLE, potholeEvents.first().eventType)
@@ -250,10 +257,26 @@ class RoadSenseRegressionFixesTest {
         val breakerProc = RoadImpactProcessor().apply { start(cal, 0L) }
         val breakerGnss = slowGnss.copy(speedMs = 5.0f, hasSpeed = true)
         val breakerEvents = feedWave(breakerProc, breakerGnss) { i ->
-            if (i in 25..33) (0.62f * gravity) * sin(PI * (i - 25) / 8.0).toFloat() else 0f
+            if (i in 25..33) (0.68f * gravity) * sin(PI * (i - 25) / 8.0).toFloat() else 0f
         }
         assertEquals("Broad speed breaker must be detected", 1, breakerEvents.size)
         assertEquals(RoadEventType.SPEED_BREAKER, breakerEvents.first().eventType)
+
+        // Single sharp jerk on smooth road must NOT flip surface quality to ROUGH (red)
+        val jerkProc = RoadImpactProcessor().apply { start(cal, 0L) }
+        var jTs = 1_000_000_000L
+        repeat(60) { i ->
+            val jerk = if (i in 25..31) (1.1f * gravity) * sin(PI * (i - 25) / 6.0).toFloat() else 0f
+            jerkProc.processSample(
+                SensorSample(Sensor.TYPE_ACCELEROMETER, jTs, 3, 0f, 0f, gravity + jerk),
+                breakerGnss, isMountStable = true, nowWallMs = jTs / 1_000_000L
+            ) { _, lat, lon, _ -> Triple(lat, lon, 0.8f) }
+            jTs += 20_000_000L
+        }
+        assertTrue(
+            "Single jerk on smooth road must not mark surface ROUGH, got ${jerkProc.summary.currentSurface}",
+            jerkProc.summary.currentSurface != RoadSurfaceQuality.ROUGH
+        )
 
         // Rough uneven road surface for 2 seconds -> classified as ROUGH
         val roughProc = RoadImpactProcessor().apply { start(cal, 0L) }
@@ -270,20 +293,66 @@ class RoadSenseRegressionFixesTest {
     }
 
     @Test
-    fun roadImpactProcessor_mergesFrontAndRearWheelHitsIntoSingleEvent() {
+    fun roadImpactProcessor_mergesFrontAndRearWheelHitsAndReboundIntoSingleEvent() {
         val proc = RoadImpactProcessor().apply { start(calibratedScooter(idleRms = 0.6f), 0L) }
         val gnss = GnssState(
             fixStatus = GnssFixStatus.FIX_3D, freshness = GnssFreshness.FRESH,
             latitude = 9.93, longitude = 76.26, hasPosition = true,
             speedMs = 5.0f, hasSpeed = true, accuracyM = 3.8f
         )
-        // Front wheel at t=0.5s, rear wheel at t=0.76s (1.3m wheelbase at 5 m/s)
-        val events = feedWave(proc, gnss, totalSamples = 120) { i ->
-            val front = if (i in 25..31) (0.65f * gravity) * sin(PI * (i - 25) / 6.0).toFloat() else 0f
-            val rear = if (i in 38..44) (0.60f * gravity) * sin(PI * (i - 38) / 6.0).toFloat() else 0f
-            front + rear
+        // Pothole at t=0.5s plus rebound/rear hit 0.85s later (like 9:32:47 double hit in ride log)
+        val events = feedWave(proc, gnss, totalSamples = 140) { i ->
+            val hit1 = if (i in 25..31) -(1.05f * gravity) * sin(PI * (i - 25) / 6.0).toFloat() else 0f
+            val hit2 = if (i in 67..73) (0.90f * gravity) * sin(PI * (i - 67) / 6.0).toFloat() else 0f
+            hit1 + hit2
         }
-        assertEquals("Front and rear wheel hits on same breaker must merge into 1 event", 1, events.size)
+        assertEquals("Pothole and close rebound hit must merge into 1 event", 1, events.size)
+    }
+
+    @Test
+    fun attitudeCompensator_preservesSustainedBrakingWithoutAbsorbingIntoGravity() {
+        val comp = com.roadsense.app.core.fusion.AttitudeAndGravityCompensator()
+        // Upright phone: Earth +Z is device +Z; braking pushes specific force along -Y (+0.35 G = 3.43 m/s^2)
+        comp.initializeFromGravity(Vec3(0f, 0f, gravity))
+        var lastEarth = Vec3.ZERO
+        repeat(75) { // 1.5 seconds of -0.35 G braking with lagged GNSS accel = 0
+            lastEarth = comp.update(
+                rawAccelDev = Vec3(0f, -0.35f * gravity, gravity),
+                unbiasedGyroDev = Vec3.ZERO,
+                dtSec = 0.02f,
+                gnssAccelMps2 = 0f,
+                impactActive = false
+            )
+        }
+        val preservedBrakingG = -lastEarth.y / gravity
+        assertTrue(
+            "Expected >= 0.28 G preserved during 1.5s braking, got $preservedBrakingG G",
+            preservedBrakingG >= 0.28f
+        )
+    }
+
+    @Test
+    fun longitudinalKalman_preservesBrakingGForceUnderLaggedGnss() {
+        val kf = com.roadsense.app.core.fusion.LongitudinalFusionFilter()
+        kf.updateGnss(15.0f, 0.4f)
+        // Steady cruise for 0.2s
+        repeat(10) { kf.predict(0f, 0.02f, imuTrustScale = 0.72f) }
+        // Hard braking at -4.0 m/s^2 (~-0.41 G) for 2s while GNSS lags 0.5s behind true speed
+        var trueSpeed = 15.0f
+        val speedHistory = ArrayDeque<Float>()
+        repeat(100) { step ->
+            trueSpeed = (trueSpeed - 4.0f * 0.02f).coerceAtLeast(0f)
+            speedHistory.addLast(trueSpeed)
+            if (speedHistory.size > 25) speedHistory.removeFirst() // 0.5s lag
+            kf.predict(-4.0f, 0.02f, imuTrustScale = 0.72f)
+            if ((step + 1) % 50 == 0) {
+                kf.updateGnss(speedHistory.first(), 0.4f)
+            }
+        }
+        assertTrue(
+            "Expected lagged GNSS not to cancel braking (got ${kf.lastFusedAccelMps2} m/s^2, bias ${kf.biasMps2})",
+            kf.lastFusedAccelMps2 <= -3.2f
+        )
     }
 
     private fun feedWave(

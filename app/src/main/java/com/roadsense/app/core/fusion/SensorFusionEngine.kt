@@ -67,7 +67,7 @@ class SensorFusionEngine(
     companion object {
         private const val GRAVITY = 9.80665f
         private const val CONSUMER_ID = "SensorFusionEngine"
-        private const val UI_PUBLISH_INTERVAL_MS = 40L
+        private const val UI_PUBLISH_INTERVAL_MS = 80L
     }
 
     private val _dynamics = MutableStateFlow(VehicleDynamicsState())
@@ -122,6 +122,7 @@ class SensorFusionEngine(
             accelLPX.reset()
             accelLPY.reset()
             accelLPZ.reset()
+            displayLongLP.reset()
             longitudinalKalman.reset()
             lastObservedSpeedNs = 0L
             lastAcceptedSpeedNs = 0L
@@ -160,10 +161,11 @@ class SensorFusionEngine(
     }
 
 
-    // Smoothed filters for display (higher cutoff reduces shock/braking lag)
-    private val accelLPX = LowPassFilter(4.5f)
-    private val accelLPY = LowPassFilter(4.5f)
-    private val accelLPZ = LowPassFilter(8.0f)
+    // Smoothed filters for live G-force & display (rejects scooter chatter while tracking real braking/cornering)
+    private val accelLPX = LowPassFilter(1.6f)
+    private val accelLPY = LowPassFilter(1.6f)
+    private val accelLPZ = LowPassFilter(2.5f)
+    private val displayLongLP = LowPassFilter(1.6f)
     private val leanLP = LowPassFilter(3.0f)
     private val yawRateLP = LowPassFilter(3.0f)
     private val horizonRollLP = LowPassFilter(4.0f)
@@ -470,6 +472,10 @@ class SensorFusionEngine(
             rideTracker?.clearWindows()
             longitudinalKalman.reset()
             attitudeCompensator.reset()
+            accelLPX.reset()
+            accelLPY.reset()
+            accelLPZ.reset()
+            displayLongLP.reset()
             longitudinalAvailable = false
             mountShiftSinceNs = 0L
             mountClearSinceNs = 0L
@@ -561,10 +567,20 @@ class SensorFusionEngine(
         // GNSS acceleration derives from the speeds already used by the Kalman filter.
         // Select one estimate so those correlated observations are not counted twice.
         val selectedLongG = when {
-            useInertial && longitudinalKalman.isInitialized -> longitudinalKalman.lastFusedAccelMps2 / GRAVITY
-            useInertial -> rawLongG
-            calibration.isFixedMount -> fallbackG
-            else -> null
+            useInertial && longitudinalKalman.isInitialized ->
+                displayLongLP.update(longitudinalKalman.lastFusedAccelMps2 / GRAVITY, dt)
+            useInertial -> {
+                displayLongLP.reset()
+                rawLongG
+            }
+            calibration.isFixedMount -> {
+                displayLongLP.reset()
+                fallbackG
+            }
+            else -> {
+                displayLongLP.reset()
+                null
+            }
         }?.takeIf { it.isFinite() }
         longitudinalAvailable = selectedLongG != null
         val impactG = linearVeh.z / GRAVITY

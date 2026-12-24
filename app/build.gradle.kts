@@ -35,8 +35,8 @@ android {
         applicationId = "com.roadsense.app"
         minSdk = 29
         targetSdk = 36
-        versionCode = 5
-        versionName = "2.1.0"
+        versionCode = 6
+        versionName = "2.1.1"
         manifestPlaceholders["mapsSdkKey"] = mapsKey
         buildConfigField("boolean", "GOOGLE_MAP_CONFIGURED", mapsKey.isNotEmpty().toString())
         buildConfigField("String", "SEARCH_URL", "\"$searchUrl\"")
@@ -95,6 +95,16 @@ android {
 
     ksp {
         arg("room.schemaLocation", "$projectDir/schemas")
+    }
+
+    val buildAbiSplits = providers.gradleProperty("roadsenseAbiSplits").orNull == "true"
+    splits {
+        abi {
+            isEnable = buildAbiSplits
+            reset()
+            include("arm64-v8a", "armeabi-v7a")
+            isUniversalApk = true
+        }
     }
 
     packaging {

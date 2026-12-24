@@ -71,25 +71,29 @@ class AttitudeAndGravityCompensator {
         val dt = dtSec.coerceIn(0.001f, 0.25f)
         val accelNorm = rawAccelDev.norm()
 
-        // Compute dynamic gating factor in [0, 1]
         val magDeviation = abs(accelNorm - GRAVITY_MPS2)
         val gyroNorm = unbiasedGyroDev.norm()
+        val estUpDev = qDevToEarth.conjugate().rotate(Vec3.UNIT_Z)
+        val fUnitDev = if (accelNorm > 3.0f) rawAccelDev / accelNorm else estUpDev
+        val err = fUnitDev.cross(estUpDev)
+        val sinErr = err.norm()
+
+        // Gate attitude correction down during braking/acceleration tilts: even a 0.30 G brake
+        // tilts specific force by ~17 deg (sinErr ~0.29) while |f|-g is only 0.43 m/s^2.
         val gate = when {
             impactActive || accelNorm < 3.0f -> 0f
-            magDeviation > 2.2f || abs(gnssAccelMps2) > 1.5f -> 0.05f
-            magDeviation > 0.9f || gyroNorm > 0.35f || abs(gnssAccelMps2) > 0.7f -> 0.25f
+            magDeviation > 1.5f || abs(gnssAccelMps2) > 1.0f -> 0.02f
+            magDeviation > 0.35f || sinErr > 0.10f || gyroNorm > 0.20f || abs(gnssAccelMps2) > 0.35f -> 0.04f
             else -> 1.0f
         }
 
         var omegaCorrected = unbiasedGyroDev
         if (gate > 0f && accelNorm > 3.0f) {
-            val fUnitDev = rawAccelDev / accelNorm
-            // Earth +Z (Up) rotated into device frame via qDevToEarth.conjugate()
-            val estUpDev = qDevToEarth.conjugate().rotate(Vec3.UNIT_Z)
-            val err = fUnitDev.cross(estUpDev)
             val kp = BASE_KP * gate
             val ki = BASE_KI * gate
-            integralErr = integralErr + err * (ki * dt)
+            val nextIntegral = integralErr + err * (ki * dt)
+            val intNorm = nextIntegral.norm()
+            integralErr = if (intNorm > 0.08f) nextIntegral * (0.08f / intNorm) else nextIntegral
             omegaCorrected = omegaCorrected + err * kp + integralErr
         }
 
